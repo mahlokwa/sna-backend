@@ -1,25 +1,6 @@
-import mysql from "mysql2";
-import dotenv from "dotenv";
-
+import mysql from 'mysql2';
+import dotenv from 'dotenv';
+import { databaseOptions } from './options.js';
 dotenv.config();
-
-const db = mysql.createPool({
-  host: process.env.DB_HOST,
-  user: process.env.DB_USER,
-  password: process.env.DB_PASSWORD,
-  database: process.env.DB_NAME,
-  port: process.env.DB_PORT || 3306
-});
-
-// Test the connection
-db.getConnection((err, connection) => {
-  if (err) {
-    console.error("Error connecting to MySQL:", err);
-  } else {
-    console.log("Connected to MySQL!");
-    connection.release();
-  }
-});
-
-export default db;
-
+// Lazy connection: no database is contacted when importing routes for isolated tests.
+export default mysql.createPool(databaseOptions(process.env));

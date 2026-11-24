@@ -1,98 +1,69 @@
+import { createRecoveryQueue } from '../services/recoveryQueue.js';
 import express from "express";
-import db from "../db/connection.js";
+import defaultDb from "../db/connection.js";
 import { generateCustomerToken } from "../utils/tokenGenerator.js";
-import { sendTokenEmail } from '../mailer.js';
+import { sendTokenEmail as defaultSendEmail } from '../mailer.js';
 
+import { transaction as defaultTransaction, endpoint, fail } from '../services/bookingService.js';
+import { normalizeName } from '../utils/bookingRules.js';
+import { sharedRateLimit, staffAuth, learnerAuth, createAccess } from '../auth/index.js';
+import { createRateLimit, normalized } from '../auth/rateLimit.js';
+export function createCustomersRouter({ rateLimit = createRateLimit, db = defaultDb, transaction = defaultTransaction, sendTokenEmail = defaultSendEmail, auth = staffAuth, learners = learnerAuth, enqueueRecovery = createRecoveryQueue(db.promise()).enqueue } = {}) {
 const router = express.Router();
+const access = createAccess(auth, learners);
+const optionalStaff = (req, res, next) => req.headers.authorization ? auth.authenticate(req, res, next) : next();
+const publicCustomer = ({ booking_token, registration_name_key, ...customer }) => customer;
+router.use((req, res, next) => { res.set('Cache-Control', 'no-store'); next(); });
 
 // ========================
 // CREATE CUSTOMER
 // ========================
-router.post("/", async (req, res) => {
-  const {
-    fullName,
-    phoneNumber,
-    email,
-    address,
-    package_type,
-    packagePrice,
-    drivingLessonsPrice,
-    learnersFee,
-    totalLessons,
-    pricePerLesson,
-    emergency_contact_name,
-    emergency_contact_phone,
-    paymentStatus
-  } = req.body;
-
+router.post('/', rateLimit({ namespace: 'registration-ip', limit: 10, windowMs: 15 * 60000 }), optionalStaff, endpoint(async (req, res) => {
+  const data = { ...req.body };
+  // Public registration cannot mint payment credit or choose its own prices.
+  if (!req.staff && data.paymentStatus === 'paid') fail(403, 'A staff member must record payments.');
+  if (!['code8', 'code10', 'code14', 'code8_learners', 'code10_learners', 'code14_learners'].includes(data.package_type)) fail(400, 'Select a valid package.');
+  const special = Boolean(req.staff) && [2000, 2500].includes(Number(data.packagePrice));
+  data.drivingLessonsPrice = special ? 2000 : 3000;
+  data.learnersFee = data.package_type.endsWith('_learners') ? 500 : 0;
+  data.packagePrice = data.drivingLessonsPrice + data.learnersFee;
+  data.totalLessons = 20;
+  data.pricePerLesson = data.drivingLessonsPrice / data.totalLessons;
+  if (typeof data.fullName !== 'string' || !normalizeName(data.fullName) || !data.phoneNumber) fail(400, 'Name and phone number are required.');
+  const nameKey = normalizeName(data.fullName);
   const bookingToken = generateCustomerToken();
-  
-  const sql = `
-    INSERT INTO customers 
-    (fullName, phoneNumber, email, address, package_type, packagePrice, drivingLessonsPrice, learnersFee, totalLessons, pricePerLesson, lessonsUsed, emergency_contact_name, emergency_contact_phone, booking_token)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
-  `;
-
-  db.query(
-    sql,
-    [
-      fullName,
-      phoneNumber,
-      email,
-      address,
-      package_type,
-      packagePrice,
-      drivingLessonsPrice,
-      learnersFee,
-      totalLessons,
-      pricePerLesson,
-      emergency_contact_name,
-      emergency_contact_phone,
-      bookingToken
-    ],
-    (err, results) => {
-      if (err) {
-        console.error(err);
-        return res.status(500).json({ message: "Database error", error: err });
-      }
-
-       const customerId = results.insertId;
-
-      // Auto-record payment if customer paid in full
-      if (paymentStatus === 'paid') {
-        const paymentSql = `
-          INSERT INTO payments (customerId, amountPaid, amountTowardLessons, amountTowardLearners, paymentDate, recordedBy)
-          VALUES (?, ?, ?, ?, CURDATE(), 'System - Paid in Full')
-        `;
-        db.query(paymentSql, [
-          customerId,
-          packagePrice,
-          drivingLessonsPrice,
-          learnersFee
-        ], (payErr) => {
-          if (payErr) console.error('Error recording full payment:', payErr);
-        });
-      }
-      // Send email if customer has an email address
-      if (email) {
-        sendTokenEmail(email, fullName, bookingToken)
-          .then(() => console.log('Token email sent to', email))
-          .catch((err) => console.error('Email sending failed:', err));
-      }
-
-      res.status(201).json({ 
-        message: "Customer added successfully", 
-        customerId: results.insertId, 
-        bookingToken: bookingToken
-      });
-    }
-  );
-});
+  let result;
+  try {
+    result = await transaction(async connection => {
+      const [insert] = await connection.query(`INSERT INTO customers (fullName, registration_name_key, phoneNumber, email, address, package_type, packagePrice, drivingLessonsPrice, learnersFee, totalLessons, pricePerLesson, lessonsUsed, emergency_contact_name, emergency_contact_phone, booking_token) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+        [data.fullName.trim(), nameKey, data.phoneNumber, data.email || null, data.address || null, data.package_type, data.packagePrice, data.drivingLessonsPrice, data.learnersFee, data.totalLessons, data.pricePerLesson, data.emergency_contact_name || null, data.emergency_contact_phone || null, bookingToken]);
+      if (data.paymentStatus === 'paid') await connection.query("INSERT INTO payments (customerId, amountPaid, amountTowardLessons, amountTowardLearners, paymentDate, recordedBy) VALUES (?, ?, ?, ?, CURDATE(), 'System - Paid in Full')", [insert.insertId, data.packagePrice, data.drivingLessonsPrice, data.learnersFee]);
+      return insert;
+    });
+  } catch (error) {
+    if (error.code === 'ER_DUP_ENTRY') fail(409, 'A learner with this name is already registered. Do not register again after a network interruption; use token recovery or contact the office.');
+    throw error;
+  }
+  if (data.email) sendTokenEmail(data.email, data.fullName, bookingToken).catch(error => console.error('Token email failed', error));
+  res.status(201).json({ message: 'Customer added successfully', customerId: result.insertId, bookingToken });
+}));
+// Recovery sends only to the stored address and never exposes a token in the response.
+router.post('/recover-token',
+  rateLimit({ namespace: 'recovery-ip', limit: 5, windowMs: 15 * 60000 }),
+  rateLimit({ namespace: 'recovery-email', limit: 1, windowMs: 60000, key: req => normalized(req.body?.email) }),
+  endpoint(async (req, res) => {
+    const email = normalized(req.body?.email);
+    if (!email || email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) fail(400, 'Enter a valid email address.');
+    // Persist before acknowledgement, without looking up the customer.
+    try { await enqueueRecovery(email); }
+    catch { return res.status(503).json({ message: 'Unable to process recovery. Please try again later.' }); }
+    res.status(202).json({ message: 'If this email is registered, recovery instructions will be sent. If you cannot access that email, contact the office.' });
+  }));
 
 // ========================
 // SEARCH CUSTOMERS BY NAME
 // ========================
-router.get("/search", (req, res) => {
+router.get("/search", auth.authenticate,  (req, res) => {
   const { name } = req.query;
 
   if (!name) {
@@ -126,11 +97,11 @@ router.get("/search", (req, res) => {
       });
     }
 
-    res.json(results);
+    res.json(results.map(publicCustomer));
   });
 });
 // Get all customers (for employer dashboard)
-router.get("/all", (req, res) => {
+router.get("/all", auth.authenticate, auth.roles('employer'),  (req, res) => {
   const sql = `
     SELECT 
       c.customerId,
@@ -158,12 +129,12 @@ router.get("/all", (req, res) => {
     if (err) {
       return res.status(500).json({ message: "Database error" });
     }
-    res.json(results);
+    res.json(results.map(publicCustomer));
   });
 });
 
 // Archive customer
-router.put("/archive/:customerId", (req, res) => {
+router.put("/archive/:customerId", auth.authenticate, auth.roles('employer'),  (req, res) => {
   const { customerId } = req.params;
 
   const sql = `UPDATE customers SET archived = 1 WHERE customerId = ?`;
@@ -182,7 +153,7 @@ router.put("/archive/:customerId", (req, res) => {
 });
 
 // delete customer
-router.delete("/delete/:customerId", (req, res) => {
+router.delete("/delete/:customerId", auth.authenticate, auth.roles('employer'),  (req, res) => {
   const { customerId } = req.params;
 
   db.getConnection((err, connection) => {
@@ -245,7 +216,7 @@ router.delete("/delete/:customerId", (req, res) => {
 // ========================
 // GET ALL CUSTOMERS
 // ========================
-router.get("/", (req, res) => {
+router.get("/", auth.authenticate, auth.roles('employer'),  (req, res) => {
   const sql = `
     SELECT * FROM customers
     ORDER BY fullName
@@ -260,7 +231,7 @@ router.get("/", (req, res) => {
       });
     }
 
-    res.json(results);
+    res.json(results.map(publicCustomer));
   });
 });
 
@@ -268,7 +239,7 @@ router.get("/", (req, res) => {
 // ========================
 // GET CUSTOMER BY ID
 // ========================
-router.get("/:customerId", (req, res) => {
+router.get("/:customerId", access.authenticate, access.customer(req => req.params.customerId), (req, res) => {
   const { customerId } = req.params;
 
   const sql = `SELECT * FROM customers WHERE customerId = ?`;
@@ -286,9 +257,11 @@ router.get("/:customerId", (req, res) => {
       return res.status(404).json({ message: "Customer not found" });
     }
 
-    res.json(results[0]);
+    res.json(publicCustomer(results[0]));
   });
 });
 
 
-export default router;
+return router;
+}
+export default createCustomersRouter({ rateLimit: sharedRateLimit });

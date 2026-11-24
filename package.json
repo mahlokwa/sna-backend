@@ -5,7 +5,14 @@
   "type": "module",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "node --test",
+    "start": "node server.js",
+    "migrate:booking-updates": "node scripts/migrate-booking-updates.js",
+    "migrate:security": "node scripts/migrate-security.js",
+    "worker:recovery": "node workers/recovery-email.js",
+    "prune:security": "node scripts/prune-security.js",
+    "test:mysql": "node --test tests/integration/mysql.test.js",
+    "test:local-mysql": "node scripts/local-mysql-rehearsal.js"
   },
   "keywords": [],
   "author": "",

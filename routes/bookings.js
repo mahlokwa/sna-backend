@@ -1,15 +1,24 @@
 import express from "express";
-import db from "../db/connection.js";
+import defaultDb from "../db/connection.js";
 
+import { schoolDate, slotTime } from '../utils/bookingRules.js';
+import { transaction as defaultTransaction, endpoint, fail, changeBooking as defaultChangeBooking } from '../services/bookingService.js';
+import { createRateLimit } from '../auth/rateLimit.js';
+import { sharedRateLimit, staffAuth, learnerAuth, createAccess } from '../auth/index.js';
+export function createBookingsRouter({ rateLimit = createRateLimit, auth = staffAuth, learners = learnerAuth, db = defaultDb, transaction = defaultTransaction, changeBooking = defaultChangeBooking } = {}) {
 const router = express.Router();
+const access = createAccess(auth, learners);
+router.use((req, res, next) => { res.set('Cache-Control', 'no-store'); next(); });
+router.post('/logout', learners.authenticate, learners.logout);
+router.get('/booking-window', (req, res) => res.json({ today: schoolDate(), bookingDate: schoolDate(1) }));
 
 // ========================
 // Verify Customer Token
 // ========================
-router.post("/verify-token", (req, res) => {
+router.post("/verify-token", rateLimit({ namespace: 'learner-login-ip', limit: 10, windowMs: 15 * 60000 }), (req, res) => {
   const { token } = req.body;
 
-  if (!token) {
+  if (typeof token !== 'string' || !/^CUST-[A-Z2-9]{8}$/.test(token.trim().toUpperCase())) {
     return res.status(400).json({ message: "Token is required" });
   }
 
@@ -32,11 +41,11 @@ router.post("/verify-token", (req, res) => {
       COALESCE(SUM(p.amountTowardLearners), 0) AS totalTowardLearners
     FROM customers c
     LEFT JOIN payments p ON c.customerId = p.customerId
-    WHERE c.booking_token = ?
+    WHERE c.booking_token = ? AND COALESCE(c.archived, 0) = 0
     GROUP BY c.customerId
   `;
 
-  db.query(sql, [token.trim().toUpperCase()], (err, results) => {
+  db.query(sql, [token.trim().toUpperCase()], async (err, results) => {
     if (err) {
       console.error("Database error:", err);
       return res.status(500).json({ 
@@ -55,11 +64,15 @@ router.post("/verify-token", (req, res) => {
 
     // Calculate correctly
     const balanceOwing = parseFloat(customer.packagePrice) - parseFloat(customer.totalPaid);
-    const lessonsUnlocked = Math.floor(customer.totalTowardLessons / customer.pricePerLesson);
-    const lessonsRemaining = lessonsUnlocked - customer.lessonsUsed;
+    const lessonsUnlocked = Math.min(customer.totalLessons, Math.floor(customer.totalTowardLessons / customer.pricePerLesson));
+    const lessonsRemaining = Math.max(0, lessonsUnlocked - customer.lessonsUsed);
 
+    let sessionToken;
+    try { sessionToken = await learners.issue(customer.customerId); }
+    catch { return res.status(503).json({ message: 'Unable to create session.' }); }
     res.json({
       message: "Token verified successfully",
+      token: sessionToken,
       customer: {
         customerId: customer.customerId,
         fullName: customer.fullName,
@@ -84,208 +97,66 @@ router.post("/verify-token", (req, res) => {
 // ========================
 // Create Booking
 // ========================
-router.post("/create", (req, res) => {
-  const {
-    customerId,
-    bookingDate,
-    bookingTime,
-    truckId,        // ADD THIS - coming from frontend
-    lessonType,
-    specialRequests
-  } = req.body;
-
-  if (!customerId || !bookingDate || !bookingTime || !truckId) {
-    return res.status(400).json({ 
-      message: "Missing required fields: customerId, bookingDate, bookingTime, truckId" 
-    });
-  }
-
-  // Check if customer has lessons remaining
-  const checkSql = `
-    SELECT 
-      c.totalLessons,
-      c.lessonsUsed,
-      c.pricePerLesson,
-      COALESCE(SUM(p.amountTowardLessons), 0) AS totalTowardLessons
-    FROM customers c
-    LEFT JOIN payments p ON c.customerId = p.customerId
-    WHERE c.customerId = ?
-    GROUP BY c.customerId
-  `;
-
-  db.query(checkSql, [customerId], (err, results) => {
-    if (err) return res.status(500).json({ message: "Error checking lesson availability", error: err.message });
-    if (results.length === 0) return res.status(404).json({ message: "Customer not found" });
-
-    const customer = results[0];
-    const lessonsUnlocked = Math.floor(customer.totalTowardLessons / customer.pricePerLesson);
-    const lessonsRemaining = lessonsUnlocked - customer.lessonsUsed;
-
-    if (lessonsRemaining <= 0) {
-      return res.status(403).json({ 
-        message: "No lessons remaining. Please make a payment to unlock more lessons." 
-      });
-    }
-
-    // Convert time to 24hr
-    const convertTo24Hour = (time12h) => {
-      const [time, modifier] = time12h.split(' ');
-      let [hours, minutes] = time.split(':');
-      if (modifier === 'AM' && hours === '12') hours = '00';
-      if (modifier === 'PM' && hours !== '12') hours = String(parseInt(hours) + 12);
-      return `${hours.padStart(2, '0')}:${minutes}`;
-    };
-
-    const startTime = convertTo24Hour(bookingTime);
-    const [hours, minutes] = startTime.split(':');
-    const totalMinutes = parseInt(hours) * 60 + parseInt(minutes) + 30;
-    const endHour = Math.floor(totalMinutes / 60).toString().padStart(2, '0');
-    const endMin = (totalMinutes % 60).toString().padStart(2, '0');
-    const endTime = `${endHour}:${endMin}`;
-
-    // CHECK 2 - Is the selected truck already booked for this slot?
-      const truckCheckSql = `
-        SELECT COUNT(*) as count 
-        FROM bookings 
-        WHERE lessonDate = ? AND startTime = ? AND truck_id = ? AND status != 'cancelled'
-      `;
-
-      db.query(truckCheckSql, [bookingDate, startTime, truckId], (truckErr, truckResults) => {
-        if (truckErr) return res.status(500).json({ message: "Error checking truck availability" });
-
-        if (truckResults[0].count > 0) {
-          return res.status(403).json({ 
-            message: "This truck is already booked for this slot. Please choose the other truck." 
-          });
-        }
-
-        // NEW - look up the instructor assigned to this truck
-        const truckInstructorSql = `
-          SELECT t.instructor_id, s.is_active
-          FROM trucks t
-          LEFT JOIN staff s ON t.instructor_id = s.staffId
-          WHERE t.id = ?
-        `;
-
-        db.query(truckInstructorSql, [truckId], (instrErr, instrResults) => {
-          if (instrErr) return res.status(500).json({ message: "Error checking truck instructor" });
-
-          if (instrResults.length === 0) {
-            return res.status(404).json({ message: "Truck not found" });
-          }
-
-          const { instructor_id, is_active } = instrResults[0];
-
-          if (!instructor_id || is_active === 0) {
-            return res.status(409).json({
-              message: "This truck currently has no active instructor assigned. Please choose another truck or contact us."
-            });
-          }
-
-          // CREATE BOOKING - now includes instructorId from the truck
-          const insertSql = `
-            INSERT INTO bookings 
-            (customerId, lessonDate, startTime, endTime, status, truck_id, instructorId)
-            VALUES (?, ?, ?, ?, 'booked', ?, ?)
-          `;
-
-          db.query(insertSql, [customerId, bookingDate, startTime, endTime, truckId, instructor_id], (err, result) => {
-            if (err) return res.status(500).json({ message: "Error creating booking", error: err.message });
-
-            const updateSql = `UPDATE customers SET lessonsUsed = lessonsUsed + 1 WHERE customerId = ?`;
-            db.query(updateSql, [customerId], (updateErr) => {
-              if (updateErr) console.error("Error updating lessons used:", updateErr);
-            });
-
-            res.status(201).json({
-              message: "Booking created successfully",
-              bookingId: result.insertId,
-              status: "booked"
-            });
-          });
-      });
-    });
+router.post('/create', access.authenticate, access.learnerOnly, access.customer(req => req.body.customerId ?? req.learner.customerId), endpoint(async (req, res) => {
+  const { bookingDate, bookingTime, truckId } = req.body;
+  const customerId = req.learner.customerId;
+  const time = slotTime(bookingTime);
+  if (!customerId || !truckId || !time) fail(400, 'Select a valid learner, vehicle and lesson time.');
+  if (bookingDate !== schoolDate(1)) fail(400, 'Only tomorrow is open for new bookings.');
+  const bookingId = await transaction(async connection => {
+    // Serialize bookings and switch changes for the assigned instructor.
+    const [vehicles] = await connection.query('SELECT instructor_id FROM trucks WHERE id = ?', [truckId]);
+    if (!vehicles[0]?.instructor_id) fail(409, 'Vehicle has no instructor.');
+    const instructorId = vehicles[0].instructor_id;
+    const [staff] = await connection.query('SELECT is_active, booking_enabled FROM staff WHERE staffId = ? FOR UPDATE', [instructorId]);
+    if (!staff[0]?.is_active || !staff[0]?.booking_enabled) fail(409, 'This instructor has switched bookings OFF.');
+    const [trucks] = await connection.query('SELECT * FROM trucks WHERE id = ? FOR UPDATE', [truckId]);
+    if (!trucks[0]?.is_active || Number(trucks[0].instructor_id) !== Number(instructorId)) fail(409, 'Vehicle is unavailable. Refresh and try again.');
+    const [customers] = await connection.query('SELECT * FROM customers WHERE customerId = ? FOR UPDATE', [customerId]);
+    const customer = customers[0];
+    if (!customer || customer.archived) fail(404, 'Active learner not found.');
+    const [paid] = await connection.query('SELECT COALESCE(SUM(amountTowardLessons), 0) AS total FROM payments WHERE customerId = ?', [customerId]);
+    if (!(Number(customer.pricePerLesson) > 0) || Math.min(customer.totalLessons, Math.floor(paid[0].total / customer.pricePerLesson)) <= customer.lessonsUsed) fail(403, 'No lessons remaining.');
+    const [existing] = await connection.query(`SELECT bookingId FROM bookings WHERE lessonDate = ? AND status NOT IN ('cancelled', 'rejected') AND (customerId = ? OR ((truck_id = ? OR instructorId = ?) AND startTime < ? AND endTime > ?)) FOR UPDATE`, [bookingDate, customerId, truckId, instructorId, time.end, time.start]);
+    if (existing.length) fail(409, 'You already have a booking that day, or this slot is no longer available.');
+    const [result] = await connection.query("INSERT INTO bookings (customerId, lessonDate, startTime, endTime, status, truck_id, instructorId) VALUES (?, ?, ?, ?, 'booked', ?, ?)", [customerId, bookingDate, time.start, time.end, truckId, instructorId]);
+    await connection.query('UPDATE customers SET lessonsUsed = lessonsUsed + 1 WHERE customerId = ?', [customerId]);
+    return result.insertId;
   });
-});
+  res.status(201).json({ message: 'Booking requested', bookingId, status: 'booked' });
+}));
 
 // ========================
 // Get Day Availability + Customer Booking Check
 // ========================
-router.get("/day-availability", (req, res) => {
-  const { lessonDate, customerId } = req.query;
-
-  if (!lessonDate) return res.status(400).json({ message: "lessonDate is required" });
-
-  // Get all bookings for this day grouped by slot
-  const slotSql = `
-    SELECT startTime, COUNT(*) as bookingCount
-    FROM bookings
-    WHERE lessonDate = ? AND status != 'cancelled'
-    GROUP BY startTime
-  `;
-
-  // Check if this customer already has a booking today
-  const customerSql = `
-    SELECT COUNT(*) as count FROM bookings
-    WHERE lessonDate = ? AND customerId = ? AND status != 'cancelled'
-  `;
-
-  db.query(slotSql, [lessonDate], (err, slotResults) => {
-    if (err) return res.status(500).json({ message: "Error fetching slot availability" });
-
-    // Build availability map — true = has space, false = full (2 bookings)
-    const slotAvailability = {};
-    slotResults.forEach(row => {
-      const time = row.startTime.substring(0, 5); // "07:00"
-      slotAvailability[time] = row.bookingCount < 2;
-    });
-
-    if (!customerId) {
-      return res.json({ slotAvailability, customerHasBooking: false });
-    }
-
-    db.query(customerSql, [lessonDate, customerId], (custErr, custResults) => {
-      if (custErr) return res.status(500).json({ message: "Error checking customer booking" });
-      const customerHasBooking = custResults[0].count > 0;
-      res.json({ slotAvailability, customerHasBooking });
-    });
-  });
-});
-
-// Get available trucks for a specific date and time slot
-router.get("/available-trucks", (req, res) => {
-  const { lessonDate, startTime } = req.query;
-
-  if (!lessonDate || !startTime) {
-    return res.status(400).json({ message: "lessonDate and startTime are required" });
+router.get('/day-availability', access.authenticate, access.learnerOnly, access.customer(req => req.query.customerId ?? req.learner.customerId), endpoint(async (req, res) => {
+  const { lessonDate } = req.query;
+  const customerId = req.learner.customerId;
+  const slotAvailability = {};
+  const open = lessonDate === schoolDate(1);
+  const [trucks] = await db.promise().query(`SELECT t.id, t.instructor_id FROM trucks t JOIN staff s ON s.staffId = t.instructor_id WHERE t.is_active = 1 AND s.is_active = 1 AND s.booking_enabled = 1`);
+  const [bookings] = await db.promise().query("SELECT customerId, truck_id, instructorId, startTime, endTime FROM bookings WHERE lessonDate = ? AND status NOT IN ('cancelled', 'rejected')", [lessonDate || '']);
+  for (let minutes = 420; minutes <= 1020; minutes += 30) {
+    const start = `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}:00`;
+    const end = `${String(Math.floor((minutes + 30) / 60)).padStart(2, '0')}:${String((minutes + 30) % 60).padStart(2, '0')}:00`;
+    slotAvailability[start.slice(0, 5)] = open && trucks.some(t => !bookings.some(b => (b.truck_id === t.id || b.instructorId === t.instructor_id) && b.startTime < end && b.endTime > start));
   }
-
-  const sql = `
-    SELECT 
-      t.id as truckId,
-      t.number_plate,
-      CASE WHEN b.truck_id IS NOT NULL THEN false ELSE true END as isAvailable
-    FROM trucks t
-    LEFT JOIN bookings b 
-      ON t.id = b.truck_id 
-      AND b.lessonDate = ? 
-      AND b.startTime = ? 
-      AND b.status != 'cancelled'
-    WHERE t.is_active = true
-  `;
-
-  db.query(sql, [lessonDate, startTime], (err, results) => {
-    if (err) return res.status(500).json({ message: "Error fetching available trucks", error: err.message });
-
-    res.json(results);
-  });
-});
-
+  res.json({ slotAvailability, customerHasBooking: bookings.some(b => Number(b.customerId) === Number(customerId)) });
+}));
+router.get('/available-trucks', endpoint(async (req, res) => {
+  const { lessonDate, startTime } = req.query;
+  if (lessonDate !== schoolDate(1)) return res.json([]);
+  if (!/^(0[7-9]|1[0-7]):(00|30)$/.test(startTime || '') || startTime > '17:00') fail(400, 'Invalid time');
+  const [rows] = await db.promise().query(`SELECT t.id AS truckId, t.number_plate,
+    NOT EXISTS (SELECT 1 FROM bookings b WHERE b.lessonDate = ? AND b.status NOT IN ('cancelled', 'rejected') AND (b.truck_id = t.id OR b.instructorId = t.instructor_id) AND b.startTime < ADDTIME(?, '00:30:00') AND b.endTime > ?) AS isAvailable
+    FROM trucks t JOIN staff s ON s.staffId = t.instructor_id WHERE t.is_active = 1 AND s.is_active = 1 AND s.booking_enabled = 1`, [lessonDate, startTime, startTime]);
+  res.json(rows);
+}));
 
 // ========================
 // Get All Bookings (for staff)
 // ========================
-router.get("/all", (req, res) => {
+router.get("/all", auth.authenticate, auth.roles('employer'), (req, res) => {
   const sql = `
     SELECT 
       b.bookingId,
@@ -324,7 +195,7 @@ router.get("/all", (req, res) => {
 // ========================
 // Get Available Instructors (for staff)
 // ========================
-router.get("/instructors", (req, res) => {
+router.get("/instructors", auth.authenticate, auth.roles('employer'), (req, res) => {
   const sql = `SELECT staffId, fullName, phoneNumber FROM staff ORDER BY fullName`;
 
   db.query(sql, (err, results) => {
@@ -343,37 +214,15 @@ router.get("/instructors", (req, res) => {
 // ========================
 // Update Booking Status & Assign Instructor (for staff)
 // ========================
-router.put("/update-status/:bookingId", (req, res) => {
-  const { bookingId } = req.params;
-  const { status, instructorId } = req.body;
-
-  const sql = `
-    UPDATE bookings 
-    SET status = ?, instructorId = ?
-    WHERE bookingId = ?
-  `;
-
-  db.query(sql, [status, instructorId || null, bookingId], (err, result) => {
-    if (err) {
-      console.error("Database error:", err);
-      return res.status(500).json({ 
-        message: "Error updating booking", 
-        error: err.message 
-      });
-    }
-
-    if (result.affectedRows === 0) {
-      return res.status(404).json({ message: "Booking not found" });
-    }
-
-    res.json({ message: "Booking updated successfully" });
-  });
-});
+router.put('/update-status/:bookingId', auth.authenticate, auth.roles('employer'), endpoint(async (req, res) => {
+  const status = req.body.status === 'confirmed' ? 'accepted' : req.body.status;
+  res.json(await changeBooking(req.params.bookingId, status, { assignedInstructorId: req.body.instructorId }));
+}));
 
 // ========================
 // Get Customer's Bookings
 // ========================
-router.get("/customer/:customerId", (req, res) => {
+router.get("/customer/:customerId", access.authenticate, access.customer(req => req.params.customerId), (req, res) => {
   const { customerId } = req.params;
 
   const sql = `
@@ -403,170 +252,22 @@ router.get("/customer/:customerId", (req, res) => {
 // ========================
 // Cancel Booking (for customers)
 // ========================
-router.put("/cancel/:bookingId", (req, res) => {
-  const { bookingId } = req.params;
-  const { customerId } = req.body;
+router.put('/cancel/:bookingId', access.authenticate, access.learnerOnly, access.customer(req => req.body.customerId ?? req.learner.customerId), endpoint(async (req, res) => {
+  res.json(await changeBooking(req.params.bookingId, 'cancelled', { customerId: req.learner.customerId }));
+}));
+for (const [action, status] of [['accept', 'accepted'], ['reject', 'rejected']]) {
+  router.put(`/${action}/:bookingId`, auth.authenticate, auth.roles('instructor'), endpoint(async (req, res) => {
+    if (req.body.instructorId !== undefined && Number(req.body.instructorId) !== Number(req.staff.staffId)) fail(403, 'You can only act as yourself.');
+    res.json(await changeBooking(req.params.bookingId, status, { instructorId: req.staff.staffId }));
+  }));
+}
 
-  // Check if booking belongs to customer and is not confirmed
-  const checkSql = `SELECT * FROM bookings WHERE bookingId = ? AND customerId = ?`;
-  
-  db.query(checkSql, [bookingId, customerId], (err, results) => {
-    if (err) {
-      return res.status(500).json({ message: "Database error" });
-    }
-
-    if (results.length === 0) {
-      return res.status(404).json({ message: "Booking not found" });
-    }
-
-    const booking = results[0];
-
-    if (booking.status === 'confirmed') {
-      return res.status(403).json({ 
-        message: "Cannot cancel confirmed bookings. Please contact us." 
-      });
-    }
-
-    // Cancel booking and return lesson
-    const cancelSql = `UPDATE bookings SET status = 'cancelled' WHERE bookingId = ?`;
-    db.query(cancelSql, [bookingId], (cancelErr) => {
-      if (cancelErr) {
-        return res.status(500).json({ message: "Error cancelling booking" });
-      }
-
-      // Return lesson to customer
-      const returnLessonSql = `UPDATE customers SET lessonsUsed = lessonsUsed - 1 WHERE customerId = ?`;
-      db.query(returnLessonSql, [customerId], (returnErr) => {
-        if (returnErr) {
-          console.error("Error returning lesson:", returnErr);
-        }
-      });
-
-      res.json({ message: "Booking cancelled successfully" });
-    });
-  });
-});
-
-// ========================
-// Accept Booking (Instructor assigns to themselves)
-// ========================
-router.put("/accept/:bookingId", (req, res) => {
-  const { bookingId } = req.params;
-  const { instructorId } = req.body;
-
-  if (!instructorId) {
-    return res.status(400).json({ message: "Instructor ID required" });
-  }
-
-  // 1️⃣ Check instructor exists
-  db.query(
-    "SELECT staffId FROM staff WHERE staffId = ?",
-    [instructorId],
-    (err, staffRows) => {
-      if (err) {
-        console.error("Staff check error:", err);
-        return res.status(500).json({ message: "Database error" });
-      }
-
-      if (staffRows.length === 0) {
-        return res.status(404).json({ message: "Instructor not found" });
-      }
-
-      // 2️⃣ Get booking
-      db.query(
-        "SELECT * FROM bookings WHERE bookingId = ?",
-        [bookingId],
-        (err, bookingRows) => {
-          if (err) {
-            console.error("Booking fetch error:", err);
-            return res.status(500).json({ message: "Database error" });
-          }
-
-          if (bookingRows.length === 0) {
-            return res.status(404).json({ message: "Booking not found" });
-          }
-
-          const booking = bookingRows[0];
-
-          if (booking.status !== "booked" || booking.instructorId !== null) {
-            return res.status(409).json({
-              message: "Booking already accepted"
-            });
-          }
-
-          if (Number(booking.instructorId) !== Number(instructorId)) {
-            return res.status(403).json({
-              message: "This booking is assigned to a different instructor."
-            });
-          }
-
-          // 3️⃣ Check time conflict
-          const conflictSql = `
-            SELECT * FROM bookings
-            WHERE instructorId = ?
-              AND lessonDate = ?
-              AND status IN ('booked','confirmed')
-              AND (
-                (startTime < ? AND endTime > ?) OR
-                (startTime < ? AND endTime > ?)
-              )
-          `;
-
-          db.query(
-            conflictSql,
-            [
-              instructorId,
-              booking.lessonDate,
-              booking.endTime,
-              booking.startTime,
-              booking.startTime,
-              booking.endTime
-            ],
-            (err, conflicts) => {
-              if (err) {
-                console.error("Conflict check error:", err);
-                return res.status(500).json({ message: "Database error" });
-              }
-
-              if (conflicts.length > 0) {
-                return res.status(409).json({
-                  message: "Time conflict! You already have a booking at this time."
-                });
-              }
-
-              // 4️⃣ Accept booking
-              db.query(
-                `
-                UPDATE bookings
-                SET status = 'confirmed', instructorId = ?
-                WHERE bookingId = ?
-                `,
-                [instructorId, bookingId],
-                (err, result) => {
-                  if (err) {
-                    console.error("Accept update error:", err);
-                    return res.status(500).json({ message: "Database error" });
-                  }
-
-                  res.json({
-                    message: "Booking accepted successfully",
-                    bookingId
-                  });
-                }
-              );
-            }
-          );
-        }
-      );
-    }
-  );
-});
 
 
 // ========================
 // Get Available Bookings (for the assigned instructor)
 // ========================
-router.get("/available", (req, res) => {
+router.get("/available", auth.authenticate, auth.roles('instructor'), auth.own(req => req.query.instructorId), (req, res) => {
   const { instructorId } = req.query;
 
   if (!instructorId) {
@@ -586,11 +287,11 @@ router.get("/available", (req, res) => {
       TIMESTAMPDIFF(HOUR, b.createdAt, NOW()) as hoursAgo
     FROM bookings b
     JOIN customers c ON b.customerId = c.customerId
-    WHERE b.status = 'booked' AND b.instructorId = ?
+    WHERE b.status = 'booked' AND b.instructorId = ? AND b.lessonDate = ?
     ORDER BY b.lessonDate ASC, b.startTime ASC
   `;
 
-  db.query(sql, [instructorId], (err, results) => {
+  db.query(sql, [instructorId, schoolDate()], (err, results) => {
     if (err) {
       return res.status(500).json({ message: "Database error" });
     }
@@ -602,7 +303,7 @@ router.get("/available", (req, res) => {
 // ========================
 // Get Instructor's Confirmed Bookings
 // ========================
-router.get("/instructor/:instructorId", (req, res) => {
+router.get("/instructor/:instructorId", auth.authenticate, auth.roles('instructor'), auth.own(req => req.params.instructorId), (req, res) => {
   const { instructorId } = req.params;
 
   const sql = `
@@ -614,7 +315,7 @@ router.get("/instructor/:instructorId", (req, res) => {
     FROM bookings b
     JOIN customers c ON b.customerId = c.customerId
     WHERE b.instructorId = ? 
-      AND b.status IN ('confirmed', 'completed')
+      AND b.status IN ('accepted', 'confirmed', 'completed')
     ORDER BY b.lessonDate DESC, b.startTime DESC
   `;
 
@@ -630,7 +331,7 @@ router.get("/instructor/:instructorId", (req, res) => {
 // ========================
 // Get Instructor's Payments (payments they recorded)
 // ========================
-router.get("/instructor-payments/:staffId", (req, res) => {
+router.get("/instructor-payments/:staffId", auth.authenticate, auth.roles('instructor'), auth.own(req => req.params.staffId), (req, res) => {
   const { staffId } = req.params;
 
   const sql = `
@@ -658,46 +359,17 @@ router.get("/instructor-payments/:staffId", (req, res) => {
 // ========================
 // Instructor Cancel Their Own Booking
 // ========================
-router.put("/instructor-cancel/:bookingId", (req, res) => {
-  const { bookingId } = req.params;
-  const { instructorId } = req.body;
+router.put('/instructor-cancel/:bookingId', auth.authenticate, auth.roles('instructor'), endpoint(async (req, res) => {
+  if (req.body.instructorId !== undefined && Number(req.body.instructorId) !== Number(req.staff.staffId)) fail(403, 'You can only act as yourself.');
+  res.json(await changeBooking(req.params.bookingId, 'cancelled', { instructorId: req.staff.staffId }));
+}));
+router.get('/balance/:customerId', access.authenticate, access.customer(req => req.params.customerId), endpoint(async (req, res) => {
+  const [rows] = await db.promise().query(`SELECT c.totalLessons, c.lessonsUsed, c.packagePrice, c.pricePerLesson, COALESCE(SUM(p.amountPaid), 0) totalPaid, COALESCE(SUM(p.amountTowardLessons), 0) totalTowardLessons FROM customers c LEFT JOIN payments p ON p.customerId = c.customerId WHERE c.customerId = ? GROUP BY c.customerId`, [req.params.customerId]);
+  if (!rows[0]) fail(404, 'Learner not found');
+  const c = rows[0];
+  res.json({ lessonsUsed: c.lessonsUsed, lessonsRemaining: Math.max(0, Math.min(c.totalLessons, Math.floor(c.totalTowardLessons / c.pricePerLesson)) - c.lessonsUsed), balanceOwing: Math.max(0, c.packagePrice - c.totalPaid) });
+}));
 
-  // Check if booking belongs to this instructor
-  const checkSql = `
-    SELECT * FROM bookings 
-    WHERE bookingId = ? 
-      AND instructorId = ? 
-      AND status = 'confirmed'
-  `;
-  
-  db.query(checkSql, [bookingId, instructorId], (err, results) => {
-    if (err) {
-      return res.status(500).json({ message: "Database error" });
-    }
-
-    if (results.length === 0) {
-      return res.status(404).json({ 
-        message: "Booking not found or you cannot cancel it" 
-      });
-    }
-
-    // Cancel: set back to 'booked' and remove instructor
-    const cancelSql = `
-      UPDATE bookings 
-      SET status = 'booked', instructorId = NULL 
-      WHERE bookingId = ?
-    `;
-    
-    db.query(cancelSql, [bookingId], (cancelErr) => {
-      if (cancelErr) {
-        return res.status(500).json({ message: "Error cancelling booking" });
-      }
-
-      res.json({ 
-        message: "Booking cancelled. It's now available for other instructors." 
-      });
-    });
-  });
-});
-
-export default router;
+return router;
+}
+export default createBookingsRouter({ rateLimit: sharedRateLimit });

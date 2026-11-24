@@ -1,12 +1,17 @@
 import express from "express";
-import db from "../db/connection.js";
+import defaultDb from "../db/connection.js";
 
+import { staffAuth, learnerAuth, createAccess } from '../auth/index.js';
+export function createPaymentsRouter({ db = defaultDb, auth = staffAuth, learners = learnerAuth } = {}) {
 const router = express.Router();
+const access = createAccess(auth, learners);
+const learnerPayment = ({ notes, recordedBy, ...payment }) => payment;
+router.use((req, res, next) => { res.set('Cache-Control', 'no-store'); next(); });
 
 // ========================
 // Record Payment
 // ========================
-router.post("/record", (req, res) => {
+router.post("/record", auth.authenticate, (req, res) => {
   const {
     customerId,
     packageDescription,
@@ -15,9 +20,11 @@ router.post("/record", (req, res) => {
     amountTowardLearners,   // ← ADD THIS
     amountOwing,
     notes,
-    recordedBy,
-    staffId
   } = req.body;
+
+  const recordedBy = req.staff.fullName;
+  const amounts = [amountPaid, amountTowardLessons ?? 0, amountTowardLearners ?? 0].map(Number);
+  if (amounts.some(value => !Number.isFinite(value) || value < 0) || amounts[0] <= 0 || Math.round(amounts[0] * 100) !== Math.round(amounts[1] * 100) + Math.round(amounts[2] * 100)) return res.status(400).json({ message: 'Payment must be positive and allocations must equal the amount paid.' });
 
   // Validation
   if (!customerId || !packageDescription || !amountPaid || !recordedBy) {
@@ -64,7 +71,7 @@ router.post("/record", (req, res) => {
 // ========================
 // Get Recent Payments
 // ========================
-router.get("/recent", (req, res) => {
+router.get("/recent", auth.authenticate, (req, res) => {
   const sql = `
     SELECT 
       p.paymentId,
@@ -91,14 +98,14 @@ router.get("/recent", (req, res) => {
       });
     }
 
-    res.json(results);
+    res.json(req.learner ? results.map(learnerPayment) : results);
   });
 });
 
 // ========================
 // Get Payments by Customer
 // ========================
-router.get("/customer/:customerId", (req, res) => {
+router.get("/customer/:customerId", access.authenticate, access.customer(req => req.params.customerId), (req, res) => {
   const { customerId } = req.params;
 
   const sql = `
@@ -120,12 +127,12 @@ router.get("/customer/:customerId", (req, res) => {
       });
     }
 
-    res.json(results);
+    res.json(req.learner ? results.map(learnerPayment) : results);
   });
 });
 
 // Get all payments (for employer dashboard)
-router.get("/all", (req, res) => {
+router.get("/all", auth.authenticate, auth.roles('employer'), (req, res) => {
   const sql = `
     SELECT 
       p.*,
@@ -140,14 +147,14 @@ router.get("/all", (req, res) => {
     if (err) {
       return res.status(500).json({ message: "Database error" });
     }
-    res.json(results);
+    res.json(req.learner ? results.map(learnerPayment) : results);
   });
 });
 
 // ========================
 // Get Payment by ID
 // ========================
-router.get("/:paymentId", (req, res) => {
+router.get("/:paymentId", access.authenticate, (req, res) => {
   const { paymentId } = req.params;
 
   const sql = `
@@ -174,10 +181,13 @@ router.get("/:paymentId", (req, res) => {
       return res.status(404).json({ message: "Payment not found" });
     }
 
-    res.json(results[0]);
+    if (req.learner && Number(results[0].customerId) !== Number(req.learner.customerId)) return res.status(403).json({ message: 'You can only access your own payments.' });
+    res.json(req.learner ? learnerPayment(results[0]) : results[0]);
   });
 });
 
 
 
-export default router;
+return router;
+}
+export default createPaymentsRouter();

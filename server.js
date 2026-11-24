@@ -1,3 +1,6 @@
+import db from './db/connection.js';
+import { integerOption } from './db/options.js';
+import { createHealthRouter } from './routes/health.js';
 import dns from "dns";
 import express from "express";
 import cors from "cors";
@@ -8,8 +11,12 @@ import bookingsRoutes from "./routes/bookings.js";
 
 dns.setDefaultResultOrder("ipv4first");
 const app = express();
-app.use(cors());
+// Set only after verifying the actual trusted proxy topology in staging.
+if (process.env.TRUST_PROXY_HOPS) app.set('trust proxy', integerOption(process.env.TRUST_PROXY_HOPS, 0, 'TRUST_PROXY_HOPS', 0, 10));
+app.use(cors({ origin: process.env.FRONTEND_ORIGIN || 'http://localhost:3000' }));
 app.use(express.json());
+
+app.use('/health', createHealthRouter(db.promise()));
 
 // Routes
 app.use("/api/customers", customersRoute);
@@ -17,7 +24,8 @@ app.use("/api/staff", staffRoutes);
 app.use("/api/payments", paymentRoutes);
 app.use("/api/bookings", bookingsRoutes);
 
-const PORT = 5000;
-app.listen(PORT, () => {
+const PORT = process.env.PORT || 5000;
+const server = app.listen(PORT, '0.0.0.0', () => {
+  if (process.send) process.send({ port: server.address().port });
   console.log(`Server running on port ${PORT}`);
 });

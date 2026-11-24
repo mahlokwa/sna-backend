@@ -1,21 +1,37 @@
 import express from "express";
-import bcrypt from "bcrypt";
-import db from "../db/connection.js";
+import defaultBcrypt from "bcrypt";
+import defaultDb from "../db/connection.js";
 
+import { endpoint, fail } from '../services/bookingService.js';
+import { createRateLimit, normalized } from '../auth/rateLimit.js';
+import { sharedRateLimit, staffAuth } from '../auth/index.js';
+export function createStaffRouter({ rateLimit = createRateLimit, db = defaultDb, bcrypt = defaultBcrypt, auth = staffAuth } = {}) {
 const router = express.Router();
-
-// Admin verification code (store this securely in environment variables)
-const ADMIN_CODE = "staff360"; // Change this!
+router.use((req, res, next) => { res.set('Cache-Control', 'no-store'); next(); });
+// Login is public; every other staff endpoint requires a verified session.
+router.use((req, res, next) => req.method === 'POST' && req.path === '/login' ? next() : auth.authenticate(req, res, next));
+router.post('/logout', auth.logout);
+router.get('/me', (req, res) => res.json(req.staff));
+router.get('/:staffId/booking-availability', auth.roles('instructor'), auth.own(req => req.params.staffId), endpoint(async (req, res) => {
+  const [rows] = await db.promise().query('SELECT booking_enabled FROM staff WHERE staffId = ?', [req.params.staffId]);
+  if (!rows[0]) fail(404, 'Instructor not found');
+  res.json({ enabled: Boolean(rows[0].booking_enabled) });
+}));
+router.put('/:staffId/booking-availability', auth.roles('instructor'), auth.own(req => req.params.staffId), endpoint(async (req, res) => {
+  if (typeof req.body.enabled !== 'boolean') fail(400, 'ON or OFF is required');
+  const [result] = await db.promise().query('UPDATE staff SET booking_enabled = ? WHERE staffId = ?', [req.body.enabled, req.params.staffId]);
+  if (!result.affectedRows) fail(404, 'Instructor not found');
+  res.json({ enabled: req.body.enabled });
+}));
 
 // ========================
 // Staff Registration
 // ========================
-router.post("/register", async (req, res) => {
-  const { fullName, role, email, phoneNumber, username, password, adminCode } = req.body;
+router.post("/register", auth.roles('employer'), async (req, res) => {
+  const { fullName, role, email, phoneNumber, username, password } = req.body;
 
-  // Verify admin code
-  if (adminCode !== ADMIN_CODE) {
-    return res.status(403).json({ message: "Invalid admin code" });
+  if (!['instructor', 'employer'].includes(role) || typeof username !== 'string' || !username.trim() || typeof password !== 'string' || password.length < 10 || !fullName || !email) {
+    return res.status(400).json({ message: 'Provide valid staff details and a password of at least 10 characters.' });
   }
 
   // ✅ Extra validation for employer role
@@ -94,8 +110,9 @@ router.post("/register", async (req, res) => {
 // ========================
 // Staff Login
 // ========================
-router.post("/login", (req, res) => {
+router.post("/login", rateLimit({ namespace: 'staff-login-ip', limit: 20, windowMs: 15 * 60000 }), rateLimit({ namespace: 'staff-login-name', limit: 10, windowMs: 15 * 60000, key: req => normalized(req.body?.username) }), (req, res) => {
   const { username, password } = req.body;
+  if (typeof username !== 'string' || typeof password !== 'string' || !username || !password) return res.status(400).json({ message: 'Username and password required.' });
 
   const sql = `SELECT * FROM staff WHERE username = ?`;
   db.query(sql, [username], async (err, results) => {
@@ -111,13 +128,14 @@ router.post("/login", (req, res) => {
 
     try {
       const match = await bcrypt.compare(password, staff.passwordHash);
-      if (!match) {
+      if (!match || !Number(staff.is_active) || !['instructor', 'employer'].includes(staff.role)) {
         return res.status(401).json({ message: "Invalid username or password" });
       }
 
       // Login successful
       res.json({
         message: "Login successful",
+        token: await auth.issue(staff.staffId),
         staffId: staff.staffId,
         fullName: staff.fullName,
         role: staff.role,
@@ -133,7 +151,7 @@ router.post("/login", (req, res) => {
 // ========================
 // Get all staff members (for employer dashboard)
 // ========================
-router.get("/all", (req, res) => {
+router.get("/all", auth.roles('employer'), (req, res) => {
   const sql = `
     SELECT 
       staffId,
@@ -158,7 +176,7 @@ router.get("/all", (req, res) => {
 // ========================
 // Update staff role
 // ========================
-router.put("/update-role/:staffId", (req, res) => {
+router.put("/update-role/:staffId", auth.roles('employer'), (req, res) => {
   const { staffId } = req.params;
   const { role } = req.body;
 
@@ -184,7 +202,7 @@ router.put("/update-role/:staffId", (req, res) => {
 // ========================
 // Delete staff member
 // ========================
-router.delete("/delete/:staffId", (req, res) => {
+router.delete("/delete/:staffId", auth.roles('employer'), (req, res) => {
   const { staffId } = req.params;
 
   // Check if staff has any bookings or payments
@@ -222,4 +240,6 @@ router.delete("/delete/:staffId", (req, res) => {
   });
 });
 
-export default router;
+return router;
+}
+export default createStaffRouter({ rateLimit: sharedRateLimit });
