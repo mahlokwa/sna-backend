@@ -11,7 +11,7 @@ Node/Express and mysql2 now use MySQL InnoDB for staff and learner sessions, sha
 
 ## Run and migrate
 
-Install `npm ci`; configure values privately from `.env.example`. API: `npm start`. Worker: `npm run worker:recovery` in a separate process sharing the same database and mail configuration. Run `npm run prune:security` on a schedule: it removes expired sessions/counters and finished email jobs older than seven days. Monitor failed jobs before pruning. Failed jobs are terminal after five attempts; operators must review and deliberately requeue if appropriate. Do not log email tokens or authorization headers.
+Install `npm ci`; configure values privately from `.env.example`. API and recovery consumer: `npm start` (or `node server.js`). The consumer starts immediately, polls every second when idle, and drains ready jobs using the existing MySQL leases and retries. Optional standalone consumer: `npm run worker:recovery`, sharing the same database and mail configuration; it is not required for the API to send recovery emails. Both entrypoints stop claiming on SIGTERM/SIGINT, wait for active work, then close the pool. A 25-second shutdown deadline leaves interrupted jobs recoverable after their lease expires. Run `npm run prune:security` on a schedule: it removes expired sessions/counters and finished email jobs older than seven days. Monitor failed jobs before pruning. Failed jobs are terminal after five attempts; operators must review and deliberately requeue if appropriate. Do not log email tokens or authorization headers.
 
 Before deploying new code, back up the target database and stop writers for the booking migration. Run in this order:
 
@@ -90,3 +90,9 @@ References: https://render.com/docs/web-services and https://render.com/docs/faq
 See HOSTED-STAGING.md for a Vercel-preview / separate Render API-and-worker setup. No hosted staging target has yet been identified. `/health/live` checks the process; `/health/ready` verifies database access and required migration tables/columns, returning a generic 503 on failure. Configure Render's HTTP health-check path to `/health/ready` on the staging service only.
 
 `DB_TLS=true` enables verified TLS and hostname checks; optional `DB_SSL_CA` supplies provider CA PEM. Invalid TLS/pool/proxy settings fail configuration. Pool/queue/connect-timeout limits are explicit in `.env.example`. Hosted certificate trust, proxy chain, origin and HTTPS still require real staging checks; local tests do not prove those conditions.
+
+## Existing hosting, no additional service
+
+The current Render Free web service can run the API and consumer with `node server.js`; no extra worker subscription is needed. Free-service sleep pauses processing. Pending jobs remain in MySQL and resume when the service wakes, so this does not guarantee prompt delivery during sleep or outages. Polling and email requests still consume existing database/network quotas.
+
+Before rollout: compare the actual schema, back up and apply both migrations with writers stopped; verify Railway certificate/hostname TLS, Render proxy/IP handling and health checks, Vercel API URL/CORS/HTTPS, and Resend sender verification/delivery. Review failed jobs and arrange pruning. No hosted tests or production migrations are authorized by this document. HOSTED-STAGING.md describes an optional separate environment, currently deferred by the owner.

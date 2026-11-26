@@ -29,7 +29,7 @@ npm run migrate:booking-updates
 npm run migrate:security
 ```
 
-Start the staging API only after migration succeeds. The separate worker starts with `npm run worker:recovery` and uses the same staging DB configuration. Use only a verified mail sandbox/approved test recipient. Do not configure TEST_MAIL_SINK on hosting; it is restricted to local tests.
+Start the staging API only after migration succeeds. The API now runs the recovery consumer itself. An optional additional standalone worker starts with `npm run worker:recovery` and uses the same staging DB configuration. A separate worker service is not required. Use only a verified mail sandbox/approved test recipient. Do not configure TEST_MAIL_SINK on hosting; it is restricted to local tests.
 
 Arrange scheduled `npm run prune:security` and alerts for failed email jobs. No schedules or hosted services have been created here. Do not treat the API health response as proof that the worker is running.
 

@@ -1,4 +1,7 @@
 import db from './db/connection.js';
+import { createRecoveryQueue } from './services/recoveryQueue.js';
+import { startRecoveryWorker, installShutdown } from './services/recoveryWorker.js';
+import { sendTokenEmail } from './mailer.js';
 import { integerOption } from './db/options.js';
 import { createHealthRouter } from './routes/health.js';
 import dns from "dns";
@@ -29,3 +32,4 @@ const server = app.listen(PORT, '0.0.0.0', () => {
   if (process.send) process.send({ port: server.address().port });
   console.log(`Server running on port ${PORT}`);
 });
+installShutdown(startRecoveryWorker(createRecoveryQueue(db.promise()), sendTokenEmail), db.promise(), server);

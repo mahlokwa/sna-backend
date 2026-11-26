@@ -164,11 +164,11 @@ test('real MySQL staging rehearsal', { skip: !socket, timeout: 120000 }, async t
     assert.equal((await request(b,'/customers/','POST',employerToken,body)).status,409);
     const [rows]=await pool.query("SELECT c.customerId, c.packagePrice, c.pricePerLesson, COUNT(p.paymentId) payments FROM customers c LEFT JOIN payments p ON p.customerId=c.customerId WHERE c.registration_name_key='synthetic retry learner' GROUP BY c.customerId");assert.equal(rows.length,1);assert.equal(rows[0].payments,1);assert.equal(Number(rows[0].packagePrice),2000);assert.equal(Number(rows[0].pricePerLesson),100);
   });
-  await t.test('durable recovery acknowledges known/unknown identically; delivery failure retries to a local HTTP mail sink after worker restart',async()=>{
-    const known=await request(a,'/customers/recover-token','POST',undefined,{email:'learner@example.test'});
-    const unknown=await request(b,'/customers/recover-token','POST',undefined,{email:'unknown@example.test'});
-    assert.equal(known.status,202);assert.deepEqual(known,unknown);
-    assert.equal((await request(b,'/customers/recover-token','POST',undefined,{email:' LEARNER@example.test '})).status,429);
+  await t.test('durable queue retries delivery and reclaims an expired worker lease',async()=>{
+    await stop(a.child); await stop(b.child);
+    const setupQueue=createRecoveryQueue(pool);
+    await setupQueue.enqueue('learner@example.test');
+    await setupQueue.enqueue('unknown@example.test');
     failMail=true;
     // Exercise the same adapter and queue used by the worker, with a local sink only.
     const sendEmail=async(toEmail,fullName,bookingToken,idempotencyKey)=>{
@@ -177,7 +177,7 @@ test('real MySQL staging rehearsal', { skip: !socket, timeout: 120000 }, async t
     const queue=createRecoveryQueue(pool,{retryMs:1});
     await queue.processOne(sendEmail);
     const [[pending]]=await pool.query("SELECT status,attempts FROM recovery_email_jobs WHERE email='learner@example.test'");assert.equal(pending.status,'pending');assert.equal(pending.attempts,1);
-    await stop(a.child);a=await start(); // Enqueuing process can disappear; job is in MySQL.
+    // Queue state is independent of the API process.
     failMail=false;await pause(5);
     const restartedQueue=createRecoveryQueue(pool,{retryMs:1});
     await Promise.all([restartedQueue.processOne(sendEmail),queue.processOne(sendEmail)]);
@@ -213,6 +213,52 @@ test('real MySQL staging rehearsal', { skip: !socket, timeout: 120000 }, async t
     const delivered=await waitForState('sent');assert.equal(delivered.attempts,2);
     assert.equal(deliveries.length,before+1);assert.equal(deliveries.at(-1).toEmail,'learner@example.test');
     await stop(restartedWorker);
+  });
+
+  await t.test('server alone sends recovery, resumes persisted retries, and shuts down cleanly', async()=>{
+    await pool.query('DELETE FROM recovery_email_jobs');
+    await pool.query('DELETE FROM auth_rate_limits');
+    failMail=true;
+    a=await start(); // No standalone worker or second API is running.
+    const known=await request(a,'/customers/recover-token','POST',undefined,{email:'learner@example.test'});
+    const unknown=await request(a,'/customers/recover-token','POST',undefined,{email:'unknown@example.test'});
+    assert.equal(known.status,202);assert.deepEqual(known,unknown);
+    async function waitJob(status, attempts) {
+      for(let i=0;i<400;i++) {
+        const [[job]]=await pool.query("SELECT * FROM recovery_email_jobs WHERE email='learner@example.test'");
+        if(job?.status===status && job.attempts===attempts)return job;
+        await pause(100);
+      }
+      assert.fail(`API worker did not reach ${status}/${attempts}`);
+    }
+    const failed=await waitJob('pending',1);
+    assert.ok(Number(failed.available_at)>Date.now(), 'retry uses existing backoff');
+    await stop(a.child);
+    await pool.query('UPDATE recovery_email_jobs SET available_at=0 WHERE id=?',[failed.id]);
+    const before=deliveries.length;failMail=false;
+    a=await start();
+    await waitJob('sent',2);
+    assert.equal(deliveries.length,before+1);
+    assert.equal(deliveries.at(-1).bookingToken,'CUST-ABCDEFGH');
+    // A fresh HTTP request is picked up by the already-awake API.
+    await pool.query('DELETE FROM recovery_email_jobs');
+    await pool.query('DELETE FROM auth_rate_limits');
+    assert.equal((await request(a,'/customers/recover-token','POST',undefined,{email:'learner@example.test'})).status,202);
+    await waitJob('sent',1);
+    assert.equal(deliveries.length,before+2);
+    // Exercise the real 30-second retry delay while the API remains awake.
+    await pool.query('DELETE FROM recovery_email_jobs');
+    await pool.query('DELETE FROM auth_rate_limits');
+    failMail=true;
+    await request(a,'/customers/recover-token','POST',undefined,{email:'learner@example.test'});
+    await waitJob('pending',1);
+    failMail=false;
+    await waitJob('sent',2);
+    assert.equal(deliveries.length,before+3);
+    const exited=once(a.child,'exit');a.child.kill('SIGTERM');
+    const timeout=setTimeout(()=>a.child.kill('SIGKILL'),5000);
+    const [code,signal]=await exited;clearTimeout(timeout);children.delete(a.child);
+    assert.equal(code,0);assert.equal(signal,null);
   });
 
 });
