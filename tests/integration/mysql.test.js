@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import mysql from 'mysql2/promise';
@@ -40,8 +40,8 @@ test('real MySQL staging rehearsal', { skip: !socket, timeout: 120000 }, async t
     await pool.end();
     await admin.query(`DROP DATABASE \`${database}\``);await admin.end();
   });
-  async function command(file) {
-    const child=spawn(process.execPath,[file],{cwd:backend,env});
+  async function command(file, overrides = {}) {
+    const child=spawn(process.execPath,[file],{cwd:backend,env:{...env,...overrides}});
     let output='';child.stdout.on('data',d=>output+=d);child.stderr.on('data',d=>output+=d);
     const [code]=await once(child,'exit');return {code,output};
   }
@@ -59,25 +59,49 @@ test('real MySQL staging rehearsal', { skip: !socket, timeout: 120000 }, async t
     const response=await fetch(`http://127.0.0.1:${server.port}/api${path}`,{method,headers:{'Content-Type':'application/json',...(token?{Authorization:`Bearer ${token}`}:{})},...(body?{body:JSON.stringify(body)}:{})});
     return {status:response.status,body:response.status===204?null:await response.json()};
   }
-  const schema=await readFile(new URL('../fixtures/representative-schema.sql',import.meta.url),'utf8');
+  const schema=await readFile(new URL('../fixtures/sna-live-schema.sql',import.meta.url),'utf8');
   for(const sql of schema.split(';').filter(s=>s.trim())) await pool.query(sql);
   const password='Synthetic-test-password-123!';
-  await pool.query("INSERT INTO staff (fullName,role,email,username,passwordHash) VALUES ('Synthetic Instructor','instructor','instructor@example.test','instructor',?),('Synthetic Employer','employer','employer@example.test','employer',?)",[await bcrypt.hash(password,10),await bcrypt.hash(password,10)]);
-  await pool.query("INSERT INTO customers (fullName,phoneNumber,email,package_type,packagePrice,drivingLessonsPrice,learnersFee,totalLessons,pricePerLesson,lessonsUsed,booking_token) VALUES ('Synthetic Learner','0123456789','learner@example.test','code8',3000,3000,0,20,150,1,'CUST-ABCDEFGH')");
-  await pool.query("INSERT INTO payments (customerId,amountPaid,amountTowardLessons) VALUES (1,3000,3000)");
-  await pool.query("INSERT INTO trucks (number_plate,instructor_id) VALUES ('SYNTHETIC-1',1)");
-  await pool.query("INSERT INTO bookings (customerId,lessonDate,startTime,endTime,status,truck_id,instructorId) VALUES (1,?,'07:00','07:30','confirmed',1,1)",[schoolDate(-1)]);
+  await pool.query("INSERT INTO staff (staffId,fullName,role,email,username,passwordHash) VALUES (1,'Synthetic Instructor','instructor','instructor@example.test','instructor',?),(2,'Synthetic Employer','employer','employer@example.test','employer',?)",[await bcrypt.hash(password,10),await bcrypt.hash(password,10)]);
+  await pool.query("INSERT INTO customers (customerId,fullName,phoneNumber,email,package_type,packagePrice,drivingLessonsPrice,learnersFee,totalLessons,pricePerLesson,lessonsUsed,booking_token) VALUES (1,'Synthetic Learner','0123456789','learner@example.test','code8',3000,3000,0,20,150,1,'CUST-ABCDEFGH')");
+  await pool.query("INSERT INTO payments (customerId,amountPaid,amountTowardLessons,paymentDate) VALUES (1,3000,3000,CURDATE())");
+  await pool.query("INSERT INTO trucks (id,number_plate,instructor_id) VALUES (1,'SYNTHETIC-1',1)");
+  await pool.query("INSERT INTO bookings (bookingId,customerId,lessonDate,startTime,endTime,status,truck_id,instructorId) VALUES (1,1,?,'07:00','07:30','confirmed',1,1)",[schoolDate(-1)]);
 
-  await t.test('booking migration detects duplicate names, then both migrations apply and rerun safely',async()=>{
-    await pool.query("INSERT INTO customers (fullName,packagePrice,drivingLessonsPrice,learnersFee,totalLessons,pricePerLesson,booking_token) VALUES ('  SYNTHETIC   LEARNER ',3000,3000,0,20,150,'CUST-BCDEFGHJ')");
-    const duplicate=await command('scripts/migrate-booking-updates.js');assert.notEqual(duplicate.code,0);assert.match(duplicate.output,/duplicate learner names/);
-    await pool.query("DELETE FROM customers WHERE booking_token='CUST-BCDEFGHJ'");
-    for(const file of ['scripts/migrate-booking-updates.js','scripts/migrate-security.js','scripts/migrate-booking-updates.js','scripts/migrate-security.js']) {
+  await t.test('existing same-name records survive all four migrations applied twice',async()=>{
+    await pool.query("INSERT INTO customers (phoneNumber,fullName,packagePrice,drivingLessonsPrice,learnersFee,totalLessons,pricePerLesson,booking_token) VALUES ('0000000000','  SYNTHETIC   LEARNER ',3000,3000,0,20,150,'CUST-BCDEFGHJ')");
+
+    for(const file of Array(2).fill(['scripts/migrate-booking-updates.js','scripts/migrate-security.js','scripts/migrate-slot-availability.js','scripts/migrate-active-booking-slots.js']).flat()) {
       const result=await command(file);assert.equal(result.code,0,result.output);
     }
+    const [[duplicates]]=await pool.query("SELECT COUNT(*) total FROM customers WHERE registration_name_key='synthetic learner'"); assert.equal(duplicates.total,2);
     const [[row]]=await pool.query('SELECT status FROM bookings WHERE bookingId=1');assert.equal(row.status,'accepted');
     const [engines]=await pool.query('SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=?',[database]);assert.ok(engines.every(row=>row.ENGINE==='InnoDB'));
     const [[version]]=await pool.query('SELECT VERSION() version');t.diagnostic(`Actual database: MySQL ${version.version}; synthetic schema only.`);
+  });
+  await t.test('upgrading the older unique-name migration preserves learners and permits matching names', async () => {
+    const legacyName = `${database}_legacy`;
+    await admin.query(`CREATE DATABASE \`${legacyName}\``);
+    const legacy = await mysql.createConnection({socketPath:socket,user:'root',database:legacyName});
+    try {
+      for (const sql of schema.split(';').filter(s=>s.trim())) await legacy.query(sql);
+      await legacy.query('ALTER TABLE customers ADD COLUMN registration_name_key VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, ADD UNIQUE KEY unique_registration_name (registration_name_key)');
+      await legacy.query("INSERT INTO customers (customerId,fullName,phoneNumber,registration_name_key,booking_token) VALUES (1,'Shared Name','0123456789','shared name','CUST-LEGACYAA')");
+      for (let i=0;i<2;i++) {const result=await command('scripts/migrate-booking-updates.js',{DB_NAME:legacyName}); assert.equal(result.code,0,result.output);}
+      await legacy.query("INSERT INTO customers (fullName,phoneNumber,registration_name_key,booking_token) VALUES ('Shared Name','0123456789','shared name','CUST-LEGACYBB')");
+      const [rows]=await legacy.query('SELECT customerId,booking_token FROM customers ORDER BY customerId');
+      assert.equal(rows.length,2);assert.equal(rows[0].customerId,1);assert.equal(rows[0].booking_token,'CUST-LEGACYAA');
+    } finally { await legacy.end(); await admin.query(`DROP DATABASE \`${legacyName}\``); }
+  });
+  await t.test('database constraint preserves released history and rejects a second active booking', async () => {
+    const insert = status => pool.query("INSERT INTO bookings (customerId,lessonDate,startTime,endTime,status,truck_id,instructorId) VALUES (1,'2035-01-01','15:00','15:30',?,1,1)", [status]);
+    for (const status of ['cancelled','rejected','cancelled','rejected']) await insert(status);
+    const [active] = await insert('booked');
+    for (const status of ['booked','accepted','completed']) await assert.rejects(insert(status), { code: 'ER_DUP_ENTRY' });
+    await pool.query("UPDATE bookings SET status='cancelled' WHERE bookingId=?", [active.insertId]);
+    await insert('accepted');
+    const [[row]] = await pool.query("SELECT COUNT(*) total, SUM(active_slot = 1) active FROM bookings WHERE lessonDate='2035-01-01'");
+    assert.equal(row.total, 6); assert.equal(Number(row.active), 1);
   });
   let a=await start(), b=await start();
   await t.test('real readiness reports migrated schema and fails closed when a required table is absent',async()=>{
@@ -129,11 +153,11 @@ test('real MySQL staging rehearsal', { skip: !socket, timeout: 120000 }, async t
     assert.equal((await request(b,'/staff/login','POST',undefined,{username:'not-registered',password:'wrong'})).status,429);
     await pool.query('DELETE FROM auth_rate_limits');
   });
-  await t.test('persistent OFF blocks new bookings; concurrent booking retries reserve only one lesson',async()=>{
-    assert.equal((await request(a,'/staff/1/booking-availability','PUT',staffToken,{enabled:false})).status,200);
+  await t.test('a closed slot blocks new bookings; concurrent booking retries reserve only one lesson',async()=>{
+    assert.equal((await request(a,'/staff/1/booking-availability','PUT',staffToken,{enabled:false,date:schoolDate(1),time:'08:00'})).status,200);
     const body={bookingDate:schoolDate(1),bookingTime:'08:00 AM',truckId:1};
     assert.equal((await request(b,'/bookings/create','POST',learnerToken,body)).status,409);
-    await request(a,'/staff/1/booking-availability','PUT',staffToken,{enabled:true});
+    await request(a,'/staff/1/booking-availability','PUT',staffToken,{enabled:true,date:schoolDate(1),time:'08:00'});
     const results=await Promise.all([request(a,'/bookings/create','POST',learnerToken,body),request(b,'/bookings/create','POST',learnerToken,body)]);
     assert.deepEqual(results.map(r=>r.status).sort(),[201,409]);
     const [[row]]=await pool.query('SELECT lessonsUsed FROM customers WHERE customerId=1');assert.equal(row.lessonsUsed,2);
@@ -158,11 +182,176 @@ test('real MySQL staging rehearsal', { skip: !socket, timeout: 120000 }, async t
     const rejected=await Promise.all([request(a,`/bookings/reject/${result.body.bookingId}`,'PUT',staffToken,{}),request(b,`/bookings/reject/${result.body.bookingId}`,'PUT',staffToken,{})]);assert.deepEqual(rejected.map(r=>r.status).sort(),[200,409]);
     const [[after]]=await pool.query('SELECT lessonsUsed FROM customers WHERE customerId=1');assert.equal(after.lessonsUsed,1);
   });
-  await t.test('concurrent duplicate paid registrations produce one learner and one payment; retry remains 409',async()=>{
-    const body={fullName:'Synthetic Retry Learner',phoneNumber:'0123456789',package_type:'code8',paymentStatus:'paid',packagePrice:2000};
-    const results=await Promise.all([request(a,'/customers/','POST',employerToken,body),request(b,'/customers/','POST',employerToken,body)]);assert.deepEqual(results.map(r=>r.status).sort(),[201,409]);
-    assert.equal((await request(b,'/customers/','POST',employerToken,body)).status,409);
-    const [rows]=await pool.query("SELECT c.customerId, c.packagePrice, c.pricePerLesson, COUNT(p.paymentId) payments FROM customers c LEFT JOIN payments p ON p.customerId=c.customerId WHERE c.registration_name_key='synthetic retry learner' GROUP BY c.customerId");assert.equal(rows.length,1);assert.equal(rows[0].payments,1);assert.equal(Number(rows[0].packagePrice),2000);assert.equal(Number(rows[0].pricePerLesson),100);
+  await t.test('released slots can be rebooked without deleting history; competing learners cannot double-book', async () => {
+    const learners = [];
+    for (const suffix of ['AA', 'BB']) {
+      const name = `Synthetic Rebooking ${suffix}`;
+      const token = `CUST-REBOOK${suffix}`;
+      const [insert] = await pool.query(`INSERT INTO customers
+        (fullName, registration_name_key, phoneNumber, package_type, packagePrice, drivingLessonsPrice, learnersFee, totalLessons, pricePerLesson, lessonsUsed, booking_token)
+        VALUES (?, ?, '0000000000', 'code8', 3000, 3000, 0, 20, 150, 0, ?)`, [name, name.toLowerCase(), token]);
+      await pool.query('INSERT INTO payments (customerId, amountPaid, amountTowardLessons, paymentDate) VALUES (?, 3000, 3000, CURDATE())', [insert.insertId]);
+      const login = await request(a, '/bookings/verify-token', 'POST', undefined, { token });
+      assert.equal(login.status, 200);
+      learners.push({ id: insert.insertId, token: login.body.token });
+    }
+    const body = { bookingDate: schoolDate(1), bookingTime: '01:00 PM', truckId: 1 };
+    const history = new Map();
+    for (const action of ['reject', 'cancel']) {
+      const first = await request(a, '/bookings/create', 'POST', learners[0].token, body);
+      assert.equal(first.status, 201);
+      const id = first.body.bookingId;
+      // Cover rejection of pending and cancellation of an accepted booking.
+      if (action === 'cancel') assert.equal((await request(a, `/bookings/accept/${id}`, 'PUT', staffToken, {})).status, 200);
+      const actor = action === 'reject' ? staffToken : learners[0].token;
+      assert.equal((await request(a, `/bookings/${action}/${id}`, 'PUT', actor, {})).status, 200);
+      history.set(id, action === 'reject' ? 'rejected' : 'cancelled');
+      assert.equal((await request(b, `/bookings/${action}/${id}`, 'PUT', actor, {})).status, 409);
+      const [[balance]] = await pool.query('SELECT lessonsUsed FROM customers WHERE customerId = ?', [learners[0].id]);
+      assert.equal(balance.lessonsUsed, 0);
+      const calendar = await request(a, `/bookings/day-availability?lessonDate=${body.bookingDate}`, 'GET', learners[0].token);
+      assert.equal(calendar.body.slotAvailability['13:00'], true);
+      assert.equal(calendar.body.customerHasBooking, false);
+      const vehicles = await request(a, `/bookings/available-trucks?lessonDate=${body.bookingDate}&startTime=13:00`);
+      assert.equal(Number(vehicles.body.find(row => row.truckId === 1).isAvailable), 1);
+      // Same learner may rebook the exact date, vehicle and time using a NEW row.
+      const again = await request(b, '/bookings/create', 'POST', learners[0].token, body);
+      assert.equal(again.status, 201); assert.notEqual(again.body.bookingId, id);
+      assert.equal((await request(a, '/bookings/create', 'POST', learners[1].token, body)).status, 409);
+      assert.equal((await request(a, `/bookings/accept/${again.body.bookingId}`, 'PUT', staffToken, {})).status, 200);
+      assert.equal((await request(b, '/bookings/create', 'POST', learners[1].token, body)).status, 409);
+      assert.equal((await request(a, `/bookings/cancel/${again.body.bookingId}`, 'PUT', learners[0].token, {})).status, 200);
+      history.set(again.body.bookingId, 'cancelled');
+      // Both learners race for the released slot through independent API processes.
+      const raced = await Promise.all(learners.map((learner, index) => request(index ? b : a, '/bookings/create', 'POST', learner.token, body)));
+      assert.deepEqual(raced.map(row => row.status).sort(), [201, 409]);
+      const winner = raced.findIndex(row => row.status === 201);
+      const [active] = await pool.query("SELECT bookingId FROM bookings WHERE lessonDate = ? AND truck_id = 1 AND startTime = '13:00:00' AND status NOT IN ('rejected', 'cancelled')", [body.bookingDate]);
+      assert.equal(active.length, 1);
+      assert.equal(active[0].bookingId, raced[winner].body.bookingId);
+      const [historical] = await pool.query('SELECT bookingId, status FROM bookings WHERE bookingId IN (?)', [[...history.keys()]]);
+      assert.equal(historical.length, history.size);
+      for (const row of historical) assert.equal(row.status, history.get(row.bookingId));
+      assert.equal((await request(a, `/bookings/cancel/${raced[winner].body.bookingId}`, 'PUT', learners[winner].token, {})).status, 200);
+      history.set(raced[winner].body.bookingId, 'cancelled');
+      const [balances] = await pool.query('SELECT lessonsUsed FROM customers WHERE customerId IN (?)', [learners.map(l => l.id)]);
+      assert.ok(balances.every(row => row.lessonsUsed === 0));
+    }
+    for (const learner of learners) {
+      const result = await request(a, `/bookings/customer/${learner.id}`, 'GET', learner.token);
+      assert.equal(result.status, 200);
+      const [saved] = await pool.query('SELECT bookingId, status FROM bookings WHERE customerId = ?', [learner.id]);
+      assert.equal(result.body.length, saved.length);
+      for (const row of saved) assert.equal(result.body.find(b => b.bookingId === row.bookingId).status, history.get(row.bookingId));
+    }
+  });
+  await t.test('slot settings persist, isolate instructor/date/time and enforce the seven-day window',async()=>{
+    const setting={date:schoolDate(1),time:'11:00',enabled:false};
+    const path='/staff/1/booking-availability';
+    assert.equal((await request(a,path,'PUT',undefined,setting)).status,401);
+    assert.equal((await request(a,path,'PUT',learnerToken,setting)).status,401);
+    assert.equal((await request(a,path,'PUT',employerToken,setting)).status,403);
+    assert.equal((await request(a,'/staff/2/booking-availability','PUT',staffToken,setting)).status,403);
+    for(const offset of [0,8,-1]) assert.equal((await request(a,path,'PUT',staffToken,{...setting,date:schoolDate(offset)})).status,400);
+    assert.equal((await request(a,path,'PUT',staffToken,{...setting,time:'11:15'})).status,400);
+    assert.equal((await request(a,path,'PUT',staffToken,setting)).status,200);
+    assert.equal((await request(a,path,'PUT',staffToken,{...setting,date:schoolDate(7)})).status,200);
+    await stop(a.child);a=await start();
+    const settings=await request(a,path+'?date='+schoolDate(1),'GET',staffToken);
+    assert.equal(settings.body.dates.length,7);
+    assert.equal(settings.body.slots.find(s=>s.time==='11:00').enabled,false);
+    assert.equal(settings.body.slots.find(s=>s.time==='10:30').enabled,true);
+    assert.equal(settings.body.slots.find(s=>s.time==='11:30').enabled,true);
+    const next=await request(a,path+'?date='+schoolDate(2),'GET',staffToken);
+    assert.equal(next.body.slots.find(s=>s.time==='11:00').enabled,true);
+    assert.equal((await request(a,'/bookings/create','POST',learnerToken,{bookingDate:schoolDate(1),bookingTime:'11:00 AM',truckId:1})).status,409);
+    assert.equal((await request(a,'/bookings/create','POST',learnerToken,{bookingDate:schoolDate(2),bookingTime:'11:00 AM',truckId:1})).status,400);
+    const calendar=await request(a,'/bookings/day-availability?lessonDate='+schoolDate(1),'GET',learnerToken);
+    assert.equal(calendar.body.slotAvailability['11:00'],false);
+    assert.equal(calendar.body.slotAvailability['11:30'],true);
+    const vehicles=await request(a,'/bookings/available-trucks?lessonDate='+schoolDate(1)+'&startTime=11:00');
+    assert.equal(Number(vehicles.body[0].isAvailable),0);
+    const booked=await request(a,'/bookings/create','POST',learnerToken,{bookingDate:schoolDate(1),bookingTime:'11:30 AM',truckId:1});assert.equal(booked.status,201);
+    assert.equal((await request(a,path,'PUT',staffToken,{...setting,time:'11:30'})).status,200);
+    const [[preserved]]=await pool.query('SELECT status FROM bookings WHERE bookingId=?',[booked.body.bookingId]);assert.equal(preserved.status,'booked');
+    // Other instructor's same slot stays ON, and the shared calendar can offer that vehicle.
+    const [insert]=await pool.query("INSERT INTO staff (fullName,role,email,username,passwordHash) VALUES ('Other Instructor','instructor','other@example.test','other',?)",[await bcrypt.hash(password,10)]);
+    const otherToken=await login(a,'other');
+    assert.equal((await request(a,`/staff/${insert.insertId}/booking-availability?date=${schoolDate(1)}`,'GET',otherToken)).body.slots.find(s=>s.time==='11:00').enabled,true);
+    assert.equal((await request(a,path,'PUT',otherToken,setting)).status,403);
+    const [truck]=await pool.query("INSERT INTO trucks (number_plate,instructor_id) VALUES ('SYNTHETIC-2',?)",[insert.insertId]);
+    assert.equal((await request(a,'/bookings/day-availability?lessonDate='+schoolDate(1),'GET',learnerToken)).body.slotAvailability['11:00'],true);
+    const [otherVehicles]=await pool.query('SELECT id FROM trucks WHERE id=?',[truck.insertId]);assert.equal(otherVehicles.length,1);
+    await request(a,`/bookings/cancel/${booked.body.bookingId}`,'PUT',learnerToken,{});
+  });
+  await t.test('closing and booking concurrently serialize; a completed closure blocks subsequent requests',async()=>{
+    const results=await Promise.all([
+      request(a,'/staff/1/booking-availability','PUT',staffToken,{date:schoolDate(1),time:'12:00',enabled:false}),
+      request(b,'/bookings/create','POST',learnerToken,{bookingDate:schoolDate(1),bookingTime:'12:00 PM',truckId:1})
+    ]);
+    assert.equal(results[0].status,200);assert.ok([201,409].includes(results[1].status));
+    assert.equal((await request(a,'/bookings/create','POST',learnerToken,{bookingDate:schoolDate(1),bookingTime:'12:00 PM',truckId:1})).status,409);
+    if(results[1].status===201) {
+      const [[row]]=await pool.query('SELECT status FROM bookings WHERE bookingId=?',[results[1].body.bookingId]);assert.equal(row.status,'booked');
+      await request(a,`/bookings/cancel/${results[1].body.bookingId}`,'PUT',learnerToken,{});
+    }
+  });
+  await t.test('Today Upcoming Past Archive partition dates and retain every status',async()=>{
+    const today=schoolDate(), month=today.slice(0,7)+'-01';
+    const archiveDate=new Date(Date.parse(month+'T12:00:00Z')-86400000).toISOString().slice(0,10);
+    const fixtures=[[today,'booked','today'],[schoolDate(2),'accepted','upcoming'],[archiveDate,'rejected','archive']];
+    if(today!==month)fixtures.push([schoolDate(-1),'cancelled','past']);
+    const ids=[];
+    for(const [date,status,view] of fixtures){
+      const [row]=await pool.query("INSERT INTO bookings (customerId,lessonDate,startTime,endTime,status,truck_id,instructorId) VALUES (1,?,'16:00','16:30',?,1,1)",[date,status]);ids.push([row.insertId,status,view]);
+    }
+    for(const view of ['today','upcoming','past','archive']){
+      const result=await request(a,'/bookings/instructor/1?view='+view,'GET',staffToken);assert.equal(result.status,200);
+      for(const [id,status,expected] of ids){const row=result.body.find(b=>b.bookingId===id);assert.equal(Boolean(row),expected===view);if(row)assert.equal(row.status,status);}
+    }
+    assert.equal((await request(a,'/bookings/instructor/2?view=archive','GET',staffToken)).status,403);
+    assert.equal((await request(a,'/bookings/instructor/1?view=invalid','GET',staffToken)).status,400);
+    const [rows]=await pool.query('SELECT bookingId FROM bookings WHERE bookingId IN (?)',[ids.map(x=>x[0])]);assert.equal(rows.length,ids.length);
+  });
+  await t.test('registration retries are atomic, survive lost responses/restarts, reject changed details and permit shared names and contacts',async()=>{
+    const body={requestId:randomUUID(),fullName:'Synthetic Retry Learner',phoneNumber:'0123456789',email:'shared@example.test',package_type:'code8',paymentStatus:'paid',packagePrice:2000};
+    const results=await Promise.all([request(a,'/customers/','POST',employerToken,body),request(b,'/customers/','POST',employerToken,body)]);
+    assert.deepEqual(results.map(r=>r.status),[201,201]); assert.deepEqual(results[0].body,results[1].body);
+    // Discard the response as a client would after a lost connection, then restart.
+    const lost={...body,requestId:randomUUID()};
+    const dropResponse = createServer(async (req, res) => {
+      for await (const chunk of req) { /* consume the synthetic request */ }
+      await request(a,'/customers/','POST',employerToken,lost);
+      res.destroy(); // Commit succeeded, but the browser receives a network error.
+    });
+    dropResponse.listen(0,'127.0.0.1'); await once(dropResponse,'listening');
+    try { await assert.rejects(fetch(`http://127.0.0.1:${dropResponse.address().port}`, { method:'POST', body:'synthetic' })); }
+    finally { await new Promise(resolve=>dropResponse.close(resolve)); }
+    await stop(a.child); a=await start();
+    const recovered=await request(a,'/customers/','POST',employerToken,lost); assert.equal(recovered.status,201);
+    const [[stored]]=await pool.query('SELECT customer_id FROM registration_requests WHERE request_id=?',[lost.requestId]);
+    assert.equal(recovered.body.customerId,stored.customer_id);
+    assert.equal((await request(b,'/customers/','POST',employerToken,{...body,phoneNumber:'0999999999'})).status,409);
+    assert.equal((await request(b,'/customers/','POST',staffToken,body)).status,409);
+    const separate=await request(b,'/customers/','POST',employerToken,{...body,requestId:randomUUID()});
+    assert.equal(separate.status,201);assert.notEqual(separate.body.customerId,results[0].body.customerId);
+    const [rows]=await pool.query("SELECT c.customerId,c.packagePrice,c.pricePerLesson,COUNT(p.paymentId) payments FROM customers c LEFT JOIN payments p ON p.customerId=c.customerId WHERE c.registration_name_key='synthetic retry learner' GROUP BY c.customerId");
+    assert.equal(rows.length,3); for(const row of rows) {assert.equal(row.payments,1);assert.equal(Number(row.packagePrice),2000);assert.equal(Number(row.pricePerLesson),100);}
+    const review=await request(a,'/customers/all','GET',employerToken); assert.equal(review.status,200);
+    assert.equal(Number(review.body.find(row=>row.customerId===separate.body.customerId).matchingNameReview),1);
+    assert.equal((await request(a,'/customers/all')).status,401);
+    assert.equal((await request(a,'/customers/all','GET',learnerToken)).status,401);
+    assert.equal((await request(a,'/customers/all','GET',staffToken)).status,403);
+    const profile=await request(a,'/customers/1','GET',learnerToken);assert.equal(profile.body.matchingNameReview,undefined);
+  });
+  await t.test('a failed payment rolls back the registration request and learner together',async()=>{
+    const body={requestId:randomUUID(),fullName:'Synthetic Rollback',phoneNumber:'0123456789',package_type:'code8',paymentStatus:'paid'};
+    await pool.query("CREATE TRIGGER synthetic_payment_failure BEFORE INSERT ON payments FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Synthetic failure'");
+    try {assert.equal((await request(a,'/customers/','POST',employerToken,body)).status,500);}
+    finally {await pool.query('DROP TRIGGER synthetic_payment_failure');}
+    const [[saved]]=await pool.query('SELECT COUNT(*) total FROM registration_requests WHERE request_id=?',[body.requestId]);assert.equal(saved.total,0);
+    const [[learners]]=await pool.query("SELECT COUNT(*) total FROM customers WHERE fullName='Synthetic Rollback'");assert.equal(learners.total,0);
+    assert.equal((await request(b,'/customers/','POST',employerToken,body)).status,201);
   });
   await t.test('durable queue retries delivery and reclaims an expired worker lease',async()=>{
     await stop(a.child); await stop(b.child);
@@ -182,7 +371,7 @@ test('real MySQL staging rehearsal', { skip: !socket, timeout: 120000 }, async t
     const restartedQueue=createRecoveryQueue(pool,{retryMs:1});
     await Promise.all([restartedQueue.processOne(sendEmail),queue.processOne(sendEmail)]);
     const [[sent]]=await pool.query("SELECT status,attempts FROM recovery_email_jobs WHERE email='learner@example.test'");assert.equal(sent.status,'sent');assert.equal(sent.attempts,2);
-    assert.equal(deliveries.filter(m=>m.toEmail==='learner@example.test').length,1);assert.equal(deliveries[0].bookingToken,'CUST-ABCDEFGH');assert.ok(deliveries[0].idempotencyKey);
+    assert.equal(deliveries.filter(m=>m.toEmail==='learner@example.test').length,1);const delivered=deliveries.find(m=>m.toEmail==='learner@example.test');assert.equal(delivered.bookingToken,'CUST-ABCDEFGH');assert.ok(delivered.idempotencyKey);
     // Reclaim a crashed worker's lease using a new queue instance.
     await restartedQueue.enqueue('learner@example.test');const claimed=await restartedQueue.claim();assert.ok(claimed);
     await pool.query('UPDATE recovery_email_jobs SET locked_until=0 WHERE id=?',[claimed.id]);

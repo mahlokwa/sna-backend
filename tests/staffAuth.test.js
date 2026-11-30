@@ -1,3 +1,4 @@
+import { schoolDate } from '../utils/bookingRules.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import express from 'express';
@@ -19,7 +20,7 @@ test('staff authentication, roles and ownership through actual API routes', asyn
   let booking = { bookingId: 10, instructorId: 2, customerId: 8, status: 'booked' };
   const db = {
     query(sql, args, callback) { callback(null, [{ ...people.get(1), passwordHash: 'hashed', fullName: 'Test Instructor' }]); },
-    promise: () => ({ query: async sql => {
+    promise: () => ({ getConnection: async () => ({ beginTransaction: async()=>{}, commit: async()=>{}, rollback: async()=>{}, release: ()=>{}, query: async()=> { writes++; return [{affectedRows:1}]; } }), query: async sql => {
       if (sql.startsWith('UPDATE')) { writes++; return [{ affectedRows: 1 }]; }
       return [[{ booking_enabled: 1 }]];
     } }),
@@ -86,7 +87,7 @@ test('staff authentication, roles and ownership through actual API routes', asyn
     for (const path of ['/api/staff/2/booking-availability','/api/bookings/available?instructorId=2','/api/bookings/instructor/2','/api/bookings/instructor-payments/2']) assert.equal((await request(path,'GET',instructor)).status,403);
   });
   await t.test('owner can save availability and decide own bookings without supplying an actor ID', async () => {
-    assert.equal((await request('/api/staff/2/booking-availability','PUT',owner,{ enabled:false })).status,200);
+    assert.equal((await request('/api/staff/2/booking-availability','PUT',owner,{ enabled:false, date:schoolDate(1), time:'08:00' })).status,200);
     assert.equal((await request('/api/bookings/accept/10','PUT',owner,{})).status,200);
     assert.equal(booking.status,'accepted');
     assert.equal((await request('/api/bookings/reject/10','PUT',owner,{})).status,409);

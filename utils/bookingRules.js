@@ -16,3 +16,15 @@ export function slotTime(value) {
   if (minutes < 420 || minutes > 1020) return null;
   return { start: `${String(hour).padStart(2, '0')}:${match[2]}`, end: `${String(Math.floor((minutes + 30) / 60)).padStart(2, '0')}:${String((minutes + 30) % 60).padStart(2, '0')}` };
 }
+
+export const availabilityDates = (now = new Date()) => Array.from({ length: 7 }, (_, i) => schoolDate(i + 1, now));
+export const lessonSlots = () => Array.from({ length: 21 }, (_, i) => {
+  const minutes = 420 + i * 30;
+  return `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`;
+});
+export function bookingViewRange(view, now = new Date()) {
+  const today = schoolDate(0, now), month = today.slice(0, 7) + '-01';
+  const ranges = { today: { from: today, through: today }, upcoming: { from: schoolDate(1, now) },
+    past: { from: month, before: today }, archive: { before: month } };
+  return Object.hasOwn(ranges, view) ? ranges[view] : undefined;
+}

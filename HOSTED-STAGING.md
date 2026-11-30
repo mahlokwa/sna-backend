@@ -8,7 +8,7 @@ Staging means a test copy, not the live SNA application. No hosted staging targe
 2. A separately named Render **staging API** and recovery worker, using the same reviewed backend revision.
 3. A separate staging MySQL database/user. Use synthetic records, not a copy of learner or payment data. Do not reuse production DB_* credentials or production email recipients.
 
-The baseline in tests/fixtures represents application queries but is not the authoritative production schema. Obtain a schema-only definition through an authorized channel and compare it before hosted migration. Do not apply the representative fixture to an existing database.
+The integration rehearsal uses tests/fixtures/sna-live-schema.sql, copied from the supplied live SHOW CREATE TABLE definitions, with synthetic data only. It runs on local MySQL 8.4; the source reports MySQL 9.7.4. Do not load this CREATE TABLE fixture into an existing database.
 
 ## Backend (Render staging only)
 
@@ -27,6 +27,8 @@ Run migrations manually against the identified staging database, with a backup a
 ```sh
 npm run migrate:booking-updates
 npm run migrate:security
+npm run migrate:slot-availability
+npm run migrate:active-booking-slots
 ```
 
 Start the staging API only after migration succeeds. The API now runs the recovery consumer itself. An optional additional standalone worker starts with `npm run worker:recovery` and uses the same staging DB configuration. A separate worker service is not required. Use only a verified mail sandbox/approved test recipient. Do not configure TEST_MAIL_SINK on hosting; it is restricted to local tests.
@@ -54,3 +56,5 @@ Arrange scheduled `npm run prune:security` and alerts for failed email jobs. No 
 - Confirm backups, rollback plan, pool limits and database outage behavior before any production rollout.
 
 References: https://render.com/docs/health-checks and https://sidorares.github.io/node-mysql2/docs/examples/connections/create-pool .
+
+The fourth migration (`scripts/migrate-active-booking-slots.js`) replaces `unique_truck_slot` with a generated nullable active marker and `unique_active_truck_slot`. Cancelled/rejected rows remain as history and release their slot; other statuses still reserve it. Stop writers for migrations. Application rollback alone does not restore the old constraint: new historical duplicates can prevent recreating it. Use a separately approved backup/restore plan. Shared names, phone numbers and email addresses are allowed. The first migration now replaces strict name uniqueness with request-ID retry protection; existing matching-name records do not block it.

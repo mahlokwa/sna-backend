@@ -28,8 +28,12 @@ test('learner access through real routes with isolated fake database', async t =
   let booking={bookingId:10,customerId:2,instructorId:8,status:'booked'};
   let writes=0, refunds=0, registration, payment, createdBooking;
   const jobs=[];
+  let requestHash;
   const connection={query:async (sql,args) => {
+    if(sql.startsWith('INSERT INTO registration_requests')) {requestHash=args[1]; return [{}];}
+    if(sql.startsWith('SELECT payload_hash')) return [[{payload_hash:requestHash,response_json:null}]];
     if(sql.startsWith('SELECT instructor_id FROM trucks')) return [[{instructor_id:8}]];
+    if(sql.startsWith('SELECT enabled FROM instructor_slot_availability')) return [[]];
     if(sql.startsWith('SELECT is_active')) return [[{is_active:1,booking_enabled:1}]];
     if(sql.startsWith('SELECT * FROM trucks')) return [[{is_active:1,instructor_id:8}]];
     if(sql.startsWith('SELECT * FROM customers')) return [[{...customers.get(Number(args[0]))}]];
@@ -87,7 +91,7 @@ test('learner access through real routes with isolated fake database', async t =
     assert.equal((await req('/api/bookings/create','POST',instructor,{customerId:2})).status,403);
   });
   await t.test('own booking creation uses session identity and enforces tomorrow',async()=>{
-    const data={bookingDate:schoolDate(1),bookingTime:'07:00 AM',truckId:1};
+    const data={requestId:'12345678-1234-4123-8123-123456789abc',bookingDate:schoolDate(1),bookingTime:'07:00 AM',truckId:1};
     assert.equal((await req('/api/bookings/create','POST',a,{...data,bookingDate:schoolDate()})).status,400);
     const result=await req('/api/bookings/create','POST',a,data);
     assert.equal(result.status,201);assert.equal(createdBooking[0],1);assert.equal(customers.get(1).lessonsUsed,2);
@@ -105,7 +109,7 @@ test('learner access through real routes with isolated fake database', async t =
     customers.get(1).archived=1;assert.equal((await req('/api/customers/1','GET',a)).status,401);customers.get(1).archived=0;
   });
   await t.test('registration remains public but cannot mint payment credits or arbitrary prices',async()=>{
-    const data={fullName:'New Learner',phoneNumber:'0123456789',package_type:'code8',packagePrice:1,totalLessons:999,pricePerLesson:0.01};
+    const data={requestId:'12345678-1234-4123-8123-123456789abc',fullName:'New Learner',phoneNumber:'0123456789',package_type:'code8',packagePrice:1,totalLessons:999,pricePerLesson:0.01};
     assert.equal((await req('/api/customers/','POST',undefined,{...data,paymentStatus:'paid'})).status,403);
     assert.equal((await req('/api/customers/','POST',undefined,data)).status,201);
     assert.equal(registration[6],3000);assert.equal(registration[9],20);assert.equal(registration[10],150);assert.equal(payment,undefined);

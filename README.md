@@ -18,9 +18,11 @@ Before deploying new code, back up the target database and stop writers for the 
 ```sh
 npm run migrate:booking-updates
 npm run migrate:security
+npm run migrate:slot-availability
+npm run migrate:active-booking-slots
 ```
 
-The booking migration requires the existing app schema, adds persistent instructor availability and normalized-name uniqueness, and converts confirmed to accepted. It stops on existing empty/duplicate normalized learner names without merging/deleting records. MySQL DDL is not transactional; scripts are rerunnable, but there is no down migration. Original incorrect balances are not repaired.
+The booking migration requires the existing app schema, adds persistent instructor availability, a non-unique normalized-name review index and the registration_requests table, and converts confirmed to accepted. Existing same-name learners are preserved; the former unique_registration_name index is removed if present. MySQL DDL is not transactional; scripts are rerunnable, but there is no down migration. Original incorrect balances are not repaired.
 
 The additive security migration creates `auth_sessions`, `auth_rate_limits`, and `recovery_email_jobs`. The migration user needs CREATE/ALTER/UPDATE privileges; the runtime user needs only the application tables' necessary DML privileges. No migration runs automatically at server startup. Existing in-memory sessions from the older version cannot be imported; users sign in once after rollout, then new sessions persist.
 
@@ -75,7 +77,7 @@ Driving price per lesson is R150 standard / R100 special. Prices are computed on
 
 ## Hosted staging / Render checks still required
 
-- Compare the representative baseline to the actual staging MySQL version/schema, collations, defaults, indexes, SQL modes and InnoDB engines. Verify backup/restore and migration permissions there.
+- Verify the supplied live-schema fixture against the target MySQL version/schema, collations, defaults, indexes, SQL modes and InnoDB engines. Verify backup/restore and migration permissions there.
 - Deploy API and recovery worker against the SAME staging database. Verify connectivity limits, TLS for hosted MySQL, least-privilege credentials, worker health, graceful restarts, alerts, dead-letter review and scheduled pruning. Registration welcome email is still best-effort; durable recovery is available if that email fails.
 - `PORT` is honored and the API binds `0.0.0.0`; `FRONTEND_ORIGIN` must be the exact intended frontend origin and React `REACT_APP_API_URL` must point at staging. Verify preflight and Authorization forwarding from the real browser origin.
 - Set `TRUST_PROXY_HOPS` only after checking the actual proxy chain. Verify separate client IPs and spoofed X-Forwarded-For cannot evade limits. Local tests do not prove hosted proxy trust.
@@ -95,4 +97,26 @@ See HOSTED-STAGING.md for a Vercel-preview / separate Render API-and-worker setu
 
 The current Render Free web service can run the API and consumer with `node server.js`; no extra worker subscription is needed. Free-service sleep pauses processing. Pending jobs remain in MySQL and resume when the service wakes, so this does not guarantee prompt delivery during sleep or outages. Polling and email requests still consume existing database/network quotas.
 
-Before rollout: compare the actual schema, back up and apply both migrations with writers stopped; verify Railway certificate/hostname TLS, Render proxy/IP handling and health checks, Vercel API URL/CORS/HTTPS, and Resend sender verification/delivery. Review failed jobs and arrange pruning. No hosted tests or production migrations are authorized by this document. HOSTED-STAGING.md describes an optional separate environment, currently deferred by the owner.
+Before rollout: compare the actual schema, back up and apply all four migrations with writers stopped; verify Railway certificate/hostname TLS, Render proxy/IP handling and health checks, Vercel API URL/CORS/HTTPS, and Resend sender verification/delivery. Review failed jobs and arrange pruning. No hosted tests or production migrations are authorized by this document. HOSTED-STAGING.md describes an optional separate environment, currently deferred by the owner.
+
+## Slot availability and instructor history
+
+Run `npm run migrate:slot-availability` after the earlier two migrations, before starting this revision. It creates `instructor_slot_availability` with a unique instructor/date/start-time key. Missing overrides mean ON. The old instructor-wide `booking_enabled` column is retained but ignored; previous global OFF settings no longer close slots. Review this behavior before a rollout. Existing bookings and lesson balances are not changed by this migration.
+
+Instructors can GET `/api/staff/:staffId/booking-availability?date=YYYY-MM-DD` and PUT the same path with `{date,time,enabled}` (time is 24-hour HH:MM). Dates are tomorrow through seven days ahead in Africa/Johannesburg; 30-minute starts run 07:00 through 17:00. Instructor authentication and ownership are mandatory. A shared instructor row lock serializes closure with new bookings. Closing a booked slot leaves its booking untouched. Learner creation remains tomorrow-only and checks closures under the same transaction lock. Calendar and vehicle availability also exclude closed slots.
+
+`GET /api/bookings/instructor/:instructorId?view=today|upcoming|past|archive` returns all statuses for the signed-in instructor only. Today is the South African date; Upcoming is later dates; Past is earlier dates in the current month; Archive is dates before the current month. Archive is a read-only date classification, not deletion or a scheduled data move. Month/year boundaries update automatically as dates change.
+
+The fourth migration (`scripts/migrate-active-booking-slots.js`) replaces `unique_truck_slot` with a generated nullable active marker and `unique_active_truck_slot`. Cancelled/rejected rows remain as history and release their slot; other statuses still reserve it. Stop writers for migrations. Application rollback alone does not restore the old constraint: new historical duplicates can prevent recreating it. Use a separately approved backup/restore plan. Shared names, phone numbers and email addresses are allowed. The first migration now replaces strict name uniqueness with request-ID retry protection; existing matching-name records do not block it.
+
+## Registration retries and shared names
+
+`POST /api/customers` requires a client-generated UUID v4 `requestId`. A tab retains the ID in sessionStorage across network errors, timeouts and reloads; it clears the ID after a confirmed success or an explicit separate-attempt action. No learner details or tokens are stored with that ID. Retry the original details; changing details after an uncertain outcome must not silently start a new attempt.
+
+The backend hashes the submitted details (stable key order) together with the authenticated staff ID, or anonymous identity for public registration. In one InnoDB transaction it reserves the request ID, creates the learner and optional paid-in-full payment, and saves the original response. Concurrent matching retries return the same HTTP 201 body and booking token. A reused ID with different details or staff identity is rejected; failed transactions leave no learner, payment or request reservation. Retain registration_requests rows to preserve retry protection; do not prune them as session data. Runtime access needs SELECT/INSERT/UPDATE on this table. Initial registration email is sent only on creation; the existing durable recovery flow remains available if that initial email fails.
+
+Names, phone numbers and email addresses are not learner identity keys. Distinct request IDs may create learners sharing all three. The normalized name index is non-unique; the signed-in employer customer list displays `matchingNameReview` for matching names, including older records. This flag is not exposed on learner profiles or public registration responses. No automatic merges or deletion occur. Recovery to a shared email continues to send the tokens for active learners associated with that mailbox.
+
+Rerun the revised first migration even on a local schema that previously applied strict uniqueness; it removes `unique_registration_name`, backfills the review key, adds its non-unique index and creates registration_requests. The four command names/order above remain unchanged. Frontend and backend must be released together because older clients do not supply requestId. Stop writers during migration and obtain separate authorization for production operations.
+
+Production backup and offline restore procedure (review only): [BACKUP-RESTORE-REVIEW.md](BACKUP-RESTORE-REVIEW.md). The 30 November MySQL 9.7.4 download attempt timed out; exact-version testing remains pending. See [ROLLOUT-CHECK.md](ROLLOUT-CHECK.md) for evidence.

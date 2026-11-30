@@ -1,7 +1,7 @@
 import express from "express";
 import defaultDb from "../db/connection.js";
 
-import { schoolDate, slotTime } from '../utils/bookingRules.js';
+import { schoolDate, slotTime, bookingViewRange } from '../utils/bookingRules.js';
 import { transaction as defaultTransaction, endpoint, fail, changeBooking as defaultChangeBooking } from '../services/bookingService.js';
 import { createRateLimit } from '../auth/rateLimit.js';
 import { sharedRateLimit, staffAuth, learnerAuth, createAccess } from '../auth/index.js';
@@ -108,8 +108,10 @@ router.post('/create', access.authenticate, access.learnerOnly, access.customer(
     const [vehicles] = await connection.query('SELECT instructor_id FROM trucks WHERE id = ?', [truckId]);
     if (!vehicles[0]?.instructor_id) fail(409, 'Vehicle has no instructor.');
     const instructorId = vehicles[0].instructor_id;
-    const [staff] = await connection.query('SELECT is_active, booking_enabled FROM staff WHERE staffId = ? FOR UPDATE', [instructorId]);
-    if (!staff[0]?.is_active || !staff[0]?.booking_enabled) fail(409, 'This instructor has switched bookings OFF.');
+    const [staff] = await connection.query('SELECT is_active FROM staff WHERE staffId = ? FOR UPDATE', [instructorId]);
+    if (!staff[0]?.is_active) fail(409, 'Instructor is unavailable.');
+    const [closed] = await connection.query('SELECT enabled FROM instructor_slot_availability WHERE instructor_id = ? AND lesson_date = ? AND start_time = ? FOR UPDATE', [instructorId, bookingDate, time.start]);
+    if (closed[0] && !closed[0].enabled) fail(409, 'This lesson slot is closed. Choose another time.');
     const [trucks] = await connection.query('SELECT * FROM trucks WHERE id = ? FOR UPDATE', [truckId]);
     if (!trucks[0]?.is_active || Number(trucks[0].instructor_id) !== Number(instructorId)) fail(409, 'Vehicle is unavailable. Refresh and try again.');
     const [customers] = await connection.query('SELECT * FROM customers WHERE customerId = ? FOR UPDATE', [customerId]);
@@ -134,12 +136,13 @@ router.get('/day-availability', access.authenticate, access.learnerOnly, access.
   const customerId = req.learner.customerId;
   const slotAvailability = {};
   const open = lessonDate === schoolDate(1);
-  const [trucks] = await db.promise().query(`SELECT t.id, t.instructor_id FROM trucks t JOIN staff s ON s.staffId = t.instructor_id WHERE t.is_active = 1 AND s.is_active = 1 AND s.booking_enabled = 1`);
+  const [trucks] = await db.promise().query(`SELECT t.id, t.instructor_id FROM trucks t JOIN staff s ON s.staffId = t.instructor_id WHERE t.is_active = 1 AND s.is_active = 1`);
   const [bookings] = await db.promise().query("SELECT customerId, truck_id, instructorId, startTime, endTime FROM bookings WHERE lessonDate = ? AND status NOT IN ('cancelled', 'rejected')", [lessonDate || '']);
+  const [closed] = await db.promise().query('SELECT instructor_id, start_time FROM instructor_slot_availability WHERE lesson_date = ? AND enabled = 0', [lessonDate || '']);
   for (let minutes = 420; minutes <= 1020; minutes += 30) {
     const start = `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}:00`;
     const end = `${String(Math.floor((minutes + 30) / 60)).padStart(2, '0')}:${String((minutes + 30) % 60).padStart(2, '0')}:00`;
-    slotAvailability[start.slice(0, 5)] = open && trucks.some(t => !bookings.some(b => (b.truck_id === t.id || b.instructorId === t.instructor_id) && b.startTime < end && b.endTime > start));
+    slotAvailability[start.slice(0, 5)] = open && trucks.some(t => !closed.some(c => Number(c.instructor_id) === Number(t.instructor_id) && c.start_time === start) && !bookings.some(b => (b.truck_id === t.id || b.instructorId === t.instructor_id) && b.startTime < end && b.endTime > start));
   }
   res.json({ slotAvailability, customerHasBooking: bookings.some(b => Number(b.customerId) === Number(customerId)) });
 }));
@@ -148,8 +151,8 @@ router.get('/available-trucks', endpoint(async (req, res) => {
   if (lessonDate !== schoolDate(1)) return res.json([]);
   if (!/^(0[7-9]|1[0-7]):(00|30)$/.test(startTime || '') || startTime > '17:00') fail(400, 'Invalid time');
   const [rows] = await db.promise().query(`SELECT t.id AS truckId, t.number_plate,
-    NOT EXISTS (SELECT 1 FROM bookings b WHERE b.lessonDate = ? AND b.status NOT IN ('cancelled', 'rejected') AND (b.truck_id = t.id OR b.instructorId = t.instructor_id) AND b.startTime < ADDTIME(?, '00:30:00') AND b.endTime > ?) AS isAvailable
-    FROM trucks t JOIN staff s ON s.staffId = t.instructor_id WHERE t.is_active = 1 AND s.is_active = 1 AND s.booking_enabled = 1`, [lessonDate, startTime, startTime]);
+    NOT EXISTS (SELECT 1 FROM instructor_slot_availability a WHERE a.instructor_id = t.instructor_id AND a.lesson_date = ? AND a.start_time = ? AND a.enabled = 0) AND NOT EXISTS (SELECT 1 FROM bookings b WHERE b.lessonDate = ? AND b.status NOT IN ('cancelled', 'rejected') AND (b.truck_id = t.id OR b.instructorId = t.instructor_id) AND b.startTime < ADDTIME(?, '00:30:00') AND b.endTime > ?) AS isAvailable
+    FROM trucks t JOIN staff s ON s.staffId = t.instructor_id WHERE t.is_active = 1 AND s.is_active = 1`, [lessonDate, startTime, lessonDate, startTime, startTime]);
   res.json(rows);
 }));
 
@@ -306,24 +309,17 @@ router.get("/available", auth.authenticate, auth.roles('instructor'), auth.own(r
 router.get("/instructor/:instructorId", auth.authenticate, auth.roles('instructor'), auth.own(req => req.params.instructorId), (req, res) => {
   const { instructorId } = req.params;
 
-  const sql = `
-    SELECT 
-      b.*,
-      c.fullName as customerName,
-      c.phoneNumber as customerPhone,
-      c.email as customerEmail
-    FROM bookings b
-    JOIN customers c ON b.customerId = c.customerId
-    WHERE b.instructorId = ? 
-      AND b.status IN ('accepted', 'confirmed', 'completed')
-    ORDER BY b.lessonDate DESC, b.startTime DESC
-  `;
-
-  db.query(sql, [instructorId], (err, results) => {
-    if (err) {
-      return res.status(500).json({ message: "Database error" });
-    }
-
+  const range = bookingViewRange(req.query.view || 'today');
+  if (!range) return res.status(400).json({ message: 'Choose Today, Upcoming, Past or Archive.' });
+  const conditions = ['b.instructorId = ?'];
+  const values = [instructorId];
+  for (const [key, operator] of [['from', '>='], ['through', '<='], ['before', '<']]) {
+    if (range[key]) { conditions.push(`b.lessonDate ${operator} ?`); values.push(range[key]); }
+  }
+  db.query(`SELECT b.*, c.fullName as customerName, c.phoneNumber as customerPhone, c.email as customerEmail
+    FROM bookings b JOIN customers c ON b.customerId = c.customerId
+    WHERE ${conditions.join(' AND ')} ORDER BY b.lessonDate ${req.query.view === 'upcoming' ? 'ASC' : 'DESC'}, b.startTime ASC`, values, (err, results) => {
+    if (err) return res.status(500).json({ message: 'Database error' });
     res.json(results);
   });
 });

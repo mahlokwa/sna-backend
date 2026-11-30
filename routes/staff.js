@@ -1,3 +1,5 @@
+import { availabilityDates, lessonSlots } from '../utils/bookingRules.js';
+import { withTransaction } from '../auth/mysqlStores.js';
 import express from "express";
 import defaultBcrypt from "bcrypt";
 import defaultDb from "../db/connection.js";
@@ -13,15 +15,22 @@ router.use((req, res, next) => req.method === 'POST' && req.path === '/login' ? 
 router.post('/logout', auth.logout);
 router.get('/me', (req, res) => res.json(req.staff));
 router.get('/:staffId/booking-availability', auth.roles('instructor'), auth.own(req => req.params.staffId), endpoint(async (req, res) => {
-  const [rows] = await db.promise().query('SELECT booking_enabled FROM staff WHERE staffId = ?', [req.params.staffId]);
-  if (!rows[0]) fail(404, 'Instructor not found');
-  res.json({ enabled: Boolean(rows[0].booking_enabled) });
+  const dates = availabilityDates();
+  const date = req.query.date || dates[0];
+  if (!dates.includes(date)) fail(400, 'Choose one of the next seven dates, starting tomorrow.');
+  const [rows] = await db.promise().query('SELECT start_time, enabled FROM instructor_slot_availability WHERE instructor_id = ? AND lesson_date = ?', [req.staff.staffId, date]);
+  res.json({ dates, date, slots: lessonSlots().map(time => ({ time, enabled: !rows.some(row => row.start_time.slice(0, 5) === time && !row.enabled) })) });
 }));
 router.put('/:staffId/booking-availability', auth.roles('instructor'), auth.own(req => req.params.staffId), endpoint(async (req, res) => {
-  if (typeof req.body.enabled !== 'boolean') fail(400, 'ON or OFF is required');
-  const [result] = await db.promise().query('UPDATE staff SET booking_enabled = ? WHERE staffId = ?', [req.body.enabled, req.params.staffId]);
-  if (!result.affectedRows) fail(404, 'Instructor not found');
-  res.json({ enabled: req.body.enabled });
+  const { date, time, enabled } = req.body;
+  if (!availabilityDates().includes(date) || !lessonSlots().includes(time) || typeof enabled !== 'boolean') fail(400, 'Select a date in the next seven days, a lesson slot, and ON or OFF.');
+  await withTransaction(db.promise(), async connection => {
+    // Same lock as booking creation: closure and reservation cannot bypass each other.
+    await connection.query('SELECT staffId FROM staff WHERE staffId = ? FOR UPDATE', [req.staff.staffId]);
+    await connection.query(`INSERT INTO instructor_slot_availability (instructor_id, lesson_date, start_time, enabled) VALUES (?, ?, ?, ?)
+      ON DUPLICATE KEY UPDATE enabled = ?`, [req.staff.staffId, date, time, enabled, enabled]);
+  });
+  res.json({ date, time, enabled });
 }));
 
 // ========================

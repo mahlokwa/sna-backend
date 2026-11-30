@@ -12,7 +12,9 @@
     "worker:recovery": "node workers/recovery-email.js",
     "prune:security": "node scripts/prune-security.js",
     "test:mysql": "node --test tests/integration/mysql.test.js",
-    "test:local-mysql": "node scripts/local-mysql-rehearsal.js"
+    "test:local-mysql": "node scripts/local-mysql-rehearsal.js",
+    "migrate:slot-availability": "node scripts/migrate-slot-availability.js",
+    "migrate:active-booking-slots": "node scripts/migrate-active-booking-slots.js"
   },
   "keywords": [],
   "author": "",
