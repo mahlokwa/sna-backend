@@ -20,10 +20,12 @@ export function startRecoveryWorker(queue, sendEmail, { pollMs = 1000 } = {}) {
   return { stop() { stopping = true; wake?.(); return done; } };
 }
 
-export function installShutdown(worker, pool, server) {
+export function installShutdown(worker, pool, server, maintenance) {
   let shutdown;
   const stop = () => {
     if (shutdown) return shutdown;
+    maintenance?.pause();
+    console.log('Maintenance drain started');
     // If a provider or DB hangs, leave the durable lease for startup reclamation.
     const deadline = setTimeout(() => {
       console.error('Shutdown deadline exceeded; pending recovery jobs remain in MySQL.');
@@ -31,11 +33,11 @@ export function installShutdown(worker, pool, server) {
     }, 25000);
     shutdown = (async () => {
       try {
-        await Promise.all([
-          worker.stop(),
-          server ? new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve())) : Promise.resolve(),
-        ]);
+        await worker.stop();
+        await maintenance?.drained();
         await pool.end();
+        if (server) await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+        console.log('Maintenance drain complete; database pool closed');
       } catch {
         console.error('Shutdown failed.');
         process.exitCode = 1;

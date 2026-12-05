@@ -25,11 +25,14 @@ test('real MySQL staging rehearsal', { skip: !socket, timeout: 120000 }, async t
   const children = new Set();
   const deliveries=[];
   let failMail=false;
+  let holdMail=false, heldMail;
   const sink = createServer(async (req,res) => {
     let body=''; for await(const chunk of req) body+=chunk;
     const mail=JSON.parse(body);
     if(failMail) {res.writeHead(503);res.end();return;}
-    deliveries.push(mail);res.writeHead(200);res.end('{}');
+    deliveries.push(mail);
+    if(holdMail) { heldMail=res; return; }
+    res.writeHead(200);res.end('{}');
   });
   sink.listen(0,'127.0.0.1');await once(sink,'listening');
   const env={...process.env,NODE_ENV:'test',DB_TLS:'false',DB_SSL_CA:'',DB_SOCKET:socket,DB_HOST:'127.0.0.1',DB_PORT:'1',DB_USER:'root',DB_PASSWORD:'',DB_NAME:database,PORT:'0',FRONTEND_ORIGIN:'http://localhost:3000',TRUST_PROXY_HOPS:'',RESEND_API_KEY:'',TEST_MAIL_SINK:`http://127.0.0.1:${sink.address().port}`};
@@ -45,15 +48,15 @@ test('real MySQL staging rehearsal', { skip: !socket, timeout: 120000 }, async t
     let output='';child.stdout.on('data',d=>output+=d);child.stderr.on('data',d=>output+=d);
     const [code]=await once(child,'exit');return {code,output};
   }
-  async function start() {
-    const child=fork('server.js',[],{cwd:backend,env,silent:true});children.add(child);
-    let output='';child.stderr.on('data',d=>output+=d);child.stdout.resume();
+  async function start(overrides = {}) {
+    const child=fork('server.js',[],{cwd:backend,env:{...env,MAINTENANCE_MODE:'false',MAINTENANCE_OPERATOR_KEY:'',...overrides},silent:true});children.add(child);
+    let output='';child.stderr.on('data',d=>output+=d);child.stdout.on('data',d=>output+=d);
     const port=await new Promise((resolve,reject)=>{
       const timer=setTimeout(()=>reject(Error('API startup timeout: '+output)),10000);
       child.once('message',m=>{clearTimeout(timer);resolve(m.port);});
       child.once('exit',()=>{clearTimeout(timer);reject(Error('API startup failed: '+output));});
     });
-    return {child,port};
+    return {child,port,logs:()=>output};
   }
   async function request(server,path,method='GET',token,body) {
     const response=await fetch(`http://127.0.0.1:${server.port}/api${path}`,{method,headers:{'Content-Type':'application/json',...(token?{Authorization:`Bearer ${token}`}:{})},...(body?{body:JSON.stringify(body)}:{})});
@@ -448,6 +451,77 @@ test('real MySQL staging rehearsal', { skip: !socket, timeout: 120000 }, async t
     const timeout=setTimeout(()=>a.child.kill('SIGKILL'),5000);
     const [code,signal]=await exited;clearTimeout(timeout);children.delete(a.child);
     assert.equal(code,0);assert.equal(signal,null);
+  });
+
+  await t.test('merged release stays closed with worker disabled; operator still needs authentication', async()=>{
+    const key='cd'.repeat(32);
+    const closed=await start({MAINTENANCE_MODE:'true',MAINTENANCE_OPERATOR_KEY:key});
+    try {
+      assert.deepEqual(await (await fetch(`http://127.0.0.1:${closed.port}/healthz`)).json(),{ok:true,maintenance:true});
+      for(const [path,method] of [['/customers','POST'],['/payments/record','POST'],['/bookings/create','POST'],['/staff/login','POST'],['/customers/recover-token','POST'],['/staff/1/booking-availability','PUT']]) {
+        assert.equal((await request(closed,path,method,undefined,{})).status,503);
+      }
+      const me=headers=>fetch(`http://127.0.0.1:${closed.port}/api/staff/me`,{headers});
+      assert.equal((await me({'X-SNA-Maintenance-Key':key})).status,401);
+      assert.equal((await me({'X-SNA-Maintenance-Key':key,Authorization:`Bearer ${employerToken}`})).status,200);
+      await pool.query('DELETE FROM recovery_email_jobs');
+      await createRecoveryQueue(pool).enqueue('learner@example.test');
+      const before=deliveries.length;
+      await pause(1200);
+      assert.equal(deliveries.length,before);
+      const [[job]]=await pool.query('SELECT status,attempts FROM recovery_email_jobs LIMIT 1');
+      assert.equal(job.status,'pending');assert.equal(job.attempts,0);
+      const standalone=spawn(process.execPath,['workers/recovery-email.js'],{cwd:backend,env:{...env,MAINTENANCE_MODE:'true'},stdio:'ignore'});children.add(standalone);const standaloneExit=once(standalone,'exit');
+      await pause(1200);assert.equal(deliveries.length,before);
+      if(standalone.exitCode===null) standalone.kill('SIGTERM');assert.equal((await standaloneExit)[0],0);children.delete(standalone);
+    } finally {await stop(closed.child);await pool.query('DELETE FROM recovery_email_jobs');}
+  });
+
+  await t.test('merged release drains a locked payment while refusing new requests', async()=>{
+    const running=await start();
+    const lock=await pool.getConnection();
+    try {
+      await lock.query('LOCK TABLES payments WRITE');
+      const pending=request(running,'/payments/record','POST',employerToken,{customerId:1,packageDescription:'Synthetic drain',amountPaid:100,amountTowardLessons:100,recordedBy:'Synthetic Employer'});
+      let blocked=false;
+      for(let i=0;i<100;i++) {
+        const [rows]=await pool.query('SHOW PROCESSLIST');
+        if(rows.some(row=>/INSERT INTO payments/i.test(row.Info||''))) {blocked=true;break;}
+        await pause(20);
+      }
+      assert.equal(blocked,true,'actual payment SQL must be in flight');
+      const exited=once(running.child,'exit');running.child.kill('SIGTERM');
+      for(let i=0;i<100&&!running.logs().includes('Maintenance drain started');i++) await pause(10);
+      assert.equal((await request(running,'/customers','POST',employerToken,{})).status,503);
+      assert.equal(running.child.exitCode,null);
+      await lock.query('UNLOCK TABLES');
+      assert.equal((await pending).status,201);
+      assert.equal((await exited)[0],0);
+      assert.match(running.logs(),/Maintenance drain complete; database pool closed/);
+      children.delete(running.child);
+    } finally {await lock.query('UNLOCK TABLES');lock.release();await stop(running.child);}
+  });
+
+  await t.test('merged release finishes active email, leaves next job queued, and exits cleanly', async()=>{
+    await pool.query('DELETE FROM recovery_email_jobs');
+    const queue=createRecoveryQueue(pool);
+    await queue.enqueue('learner@example.test');
+    holdMail=true;heldMail=undefined;
+    const running=await start();
+    try {
+      for(let i=0;i<200&&!heldMail;i++) await pause(20);
+      assert.ok(heldMail);
+      const exited=once(running.child,'exit');running.child.kill('SIGTERM');
+      for(let i=0;i<100&&!running.logs().includes('Maintenance drain started');i++) await pause(10);
+      await queue.enqueue('learner@example.test');
+      assert.equal(running.child.exitCode,null);
+      assert.equal((await request(running,'/customers/recover-token','POST',undefined,{email:'learner@example.test'})).status,503);
+      heldMail.writeHead(200);heldMail.end('{}');holdMail=false;
+      assert.equal((await exited)[0],0);children.delete(running.child);
+      assert.match(running.logs(),/Maintenance drain complete; database pool closed/);
+      const [jobs]=await pool.query('SELECT status FROM recovery_email_jobs ORDER BY id');
+      assert.deepEqual(jobs.map(job=>job.status),['sent','pending']);
+    } finally {holdMail=false;heldMail?.end();await stop(running.child);}
   });
 
 });

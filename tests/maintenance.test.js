@@ -26,12 +26,22 @@ test('maintenance with no operator key stays closed; workers cannot start', asyn
   const c=createMaintenanceControl({MAINTENANCE_MODE:'true'});let started=0;
   await c.startWorker(()=>{started++;}).stop();assert.equal(started,0);
   let status;
-  c.middleware({get:()=>''},{set(){},status(value){status=value;return this;},json(){}},()=>assert.fail('must remain closed'));
+  c.middleware({get:()=>''},{set(){return this;},status(value){status=value;return this;},json(){}},()=>assert.fail('must remain closed'));
   assert.equal(status,503);
 });
 test('normal mode retains API and worker behavior; invalid settings fail closed', () => {
   const c=createMaintenanceControl({});let next=0;const worker={stop(){}};
-  c.middleware({},null,()=>next++);assert.equal(next,1);assert.equal(c.startWorker(()=>worker),worker);
+  c.middleware({}, { once() {} },()=>next++);assert.equal(next,1);assert.equal(c.startWorker(()=>worker),worker);
   assert.throws(()=>createMaintenanceControl({MAINTENANCE_MODE:'typo'}));
   assert.throws(()=>createMaintenanceControl({MAINTENANCE_MODE:'true',MAINTENANCE_OPERATOR_KEY:'weak'}));
+});
+
+test('shutdown closes the operator bypass and prevents new worker starts', async () => {
+  const key='ef'.repeat(32);
+  const c=createMaintenanceControl({MAINTENANCE_MODE:'true',MAINTENANCE_OPERATOR_KEY:key});
+  c.pause();
+  let status;
+  c.middleware({get:()=>key},{set(){return this;},status(value){status=value;return this;},json(){}},()=>assert.fail('shutdown must deny operator writes'));
+  assert.equal(status,503);
+  await c.startWorker(()=>assert.fail('must not start a worker during drain')).stop();
 });

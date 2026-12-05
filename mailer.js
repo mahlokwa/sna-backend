@@ -1,10 +1,11 @@
 import { Resend } from 'resend';
 import dotenv from 'dotenv';
+import { maintenance } from './services/maintenance.js';
 dotenv.config();
 
 
 
-export const sendTokenEmail = async (toEmail, fullName, bookingToken, idempotencyKey) => {
+export const sendTokenEmail = async (toEmail, fullName, bookingToken, idempotencyKey) => maintenance.track(async () => {
   // Explicit local test sink; cannot be enabled against a remote address or in production mode.
   if (process.env.TEST_MAIL_SINK) {
     const sink = new URL(process.env.TEST_MAIL_SINK);
@@ -30,4 +31,4 @@ export const sendTokenEmail = async (toEmail, fullName, bookingToken, idempotenc
     `,
   }, idempotencyKey ? { idempotencyKey } : undefined);
   if (error) throw new Error(error.message);
-};
+});
