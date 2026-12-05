@@ -1,11 +1,12 @@
 import { Resend } from 'resend';
 import dotenv from 'dotenv';
+import { maintenance } from './services/maintenance.js';
 dotenv.config();
 
 const resend = new Resend(process.env.RESEND_API_KEY);
 
 export const sendTokenEmail = async (toEmail, fullName, bookingToken) => {
-  await resend.emails.send({
+  await maintenance.track(() => resend.emails.send({
     from: 'SNA Driving School - No Reply <noreply@snadriving.co.za>',
     to: toEmail,
     subject: 'Your SNA Driving School Booking Token',
@@ -18,5 +19,5 @@ export const sendTokenEmail = async (toEmail, fullName, bookingToken) => {
       <br/>
       <p>SNA Driving School</p>
     `,
-  });
+  }));
 };
