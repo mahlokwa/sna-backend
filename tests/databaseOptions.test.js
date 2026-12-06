@@ -24,3 +24,11 @@ test('readiness returns generic 503 on database/migration failure without leakin
   const live=await fetch(base+'/live');assert.equal(live.status,200);
   const ready=await fetch(base+'/ready');assert.equal(ready.status,503);assert.deepEqual(await ready.json(),{status:'not_ready'});assert.equal(ready.headers.get('cache-control'),'no-store');
 });
+
+test('separate TLS identity preserves strict verification and the TCP destination',()=>{
+  const options=databaseOptions({DB_HOST:'proxy.example.test',DB_PORT:'22066',DB_TLS:'true',DB_TLS_SERVERNAME:'mysql_certificate_identity',DB_SSL_CA:'test-ca'});
+  assert.equal(options.host,'mysql_certificate_identity');
+  assert.equal(options.port,22066);assert.equal(typeof options.stream,'function');
+  assert.equal(options.ssl.rejectUnauthorized,true);assert.equal(options.ssl.verifyIdentity,true);
+  for(const env of [{DB_TLS:'true',DB_HOST:'127.0.0.1'}, {DB_TLS:'true',DB_HOST:'proxy',DB_TLS_SERVERNAME:'127.0.0.1'}, {DB_TLS_SERVERNAME:'identity'},{DB_TLS:'true',DB_TLS_SERVERNAME:'identity'}, {DB_TLS:'true',DB_HOST:'proxy',DB_TLS_SERVERNAME:'bad/name'},{DB_TLS:'true',DB_HOST:'proxy',DB_TLS_SERVERNAME:'name',DB_SOCKET:'/tmp/x'}])assert.throws(()=>databaseOptions(env));
+});

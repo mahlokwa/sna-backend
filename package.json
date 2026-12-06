@@ -14,7 +14,8 @@
     "test:mysql": "node --test tests/integration/mysql.test.js",
     "test:local-mysql": "node scripts/local-mysql-rehearsal.js",
     "migrate:slot-availability": "node scripts/migrate-slot-availability.js",
-    "migrate:active-booking-slots": "node scripts/migrate-active-booking-slots.js"
+    "migrate:active-booking-slots": "node scripts/migrate-active-booking-slots.js",
+    "migrate:ssh": "node scripts/migrate-ssh.js"
   },
   "keywords": [],
   "author": "",
