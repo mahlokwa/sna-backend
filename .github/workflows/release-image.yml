@@ -13,8 +13,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      IMAGE: ghcr.io/mahlokwa/sna-private-probe-20261207-962b3ea
-      GH_TOKEN: ${{ github.token }}
+      IMAGE: ghcr.io/mahlokwa/sna-private-probe-20261207b-962b3ea
+      GH_TOKEN: ${{ secrets.GHCR_PUBLISH_TOKEN }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -28,7 +28,7 @@ jobs:
       - name: Publish harmless placeholder and enforce privacy gate
         run: |
           set -euo pipefail
-          package=/users/mahlokwa/packages/container/sna-private-probe-20261207-962b3ea
+          package=/users/mahlokwa/packages/container/sna-private-probe-20261207b-962b3ea
           code=$(curl -sS -o package.json -w '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com$package")
           test "$code" = 404
           mkdir placeholder
@@ -64,7 +64,7 @@ jobs:
           set -euo pipefail
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
           docker push "$IMAGE:962b3ea"
-          gh api /users/mahlokwa/packages/container/sna-private-probe-20261207-962b3ea > visibility.json
+          gh api /users/mahlokwa/packages/container/sna-private-probe-20261207b-962b3ea > visibility.json
           jq -e '.visibility == "private"' visibility.json
           ref=$(docker image inspect "$IMAGE:962b3ea" --format '{{index .RepoDigests 0}}')
           test "${ref#*@sha256:}" != "$ref"
