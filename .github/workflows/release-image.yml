@@ -1,18 +1,77 @@
-name: Verify image package privacy
+name: Pinned private backend image
 on:
   push:
     branches: [build/image-962b3ea]
 permissions:
   contents: read
   packages: write
+concurrency:
+  group: pinned-backend-image
+  cancel-in-progress: false
 jobs:
-  inspect:
+  image:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     env:
+      IMAGE: ghcr.io/mahlokwa/sna-private-probe-20261207-962b3ea
       GH_TOKEN: ${{ github.token }}
     steps:
-      - name: Read package visibility without publishing
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          path: packaging
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 962b3ea0e91f619168b0a5613005e833051a2802
+          persist-credentials: false
+          path: source
+      - name: Publish harmless placeholder and enforce privacy gate
         run: |
-          test "$(gh api /users/mahlokwa/packages/container/sna-backend-release-962b3ea --jq .visibility)" = public
-          gh api --method DELETE /users/mahlokwa/packages/container/sna-backend-release-962b3ea
-          echo 'Removed newly created public package; no deployment performed.' 
+          set -euo pipefail
+          package=/users/mahlokwa/packages/container/sna-private-probe-20261207-962b3ea
+          code=$(curl -sS -o package.json -w '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com$package")
+          test "$code" = 404
+          mkdir placeholder
+          printf 'Harmless registry privacy probe. No application code or credentials.\n' > placeholder/NOTICE
+          printf 'FROM scratch\nCOPY NOTICE /NOTICE\n' > placeholder/Dockerfile
+          docker build --platform linux/amd64 -t "$IMAGE:privacy-probe" placeholder
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker push "$IMAGE:privacy-probe"
+          gh api "$package" > visibility.json
+          jq '{name,visibility}' visibility.json
+          jq -e '.visibility == "private"' visibility.json
+          mkdir anonymous-config
+          if docker --config "$PWD/anonymous-config" pull "$IMAGE:privacy-probe" > anonymous.log 2>&1; then
+            echo 'STOP: anonymous pull succeeded'; exit 1
+          fi
+          grep -Ei 'unauthorized|denied|authentication required' anonymous.log
+          echo 'PASS: private metadata and anonymous access denial; application publication permitted.'
+      - name: Build exact source and test image
+        run: |
+          set -euo pipefail
+          test "$(git -C source rev-parse HEAD)" = 962b3ea0e91f619168b0a5613005e833051a2802
+          cp packaging/container/Dockerfile packaging/container/.dockerignore source/
+          docker build --platform linux/amd64 -t "$IMAGE:962b3ea" source
+          test "$(docker image inspect "$IMAGE:962b3ea" --format '{{.Architecture}}')" = amd64
+          docker run --rm --network none "$IMAGE:962b3ea" node --check server.js
+          docker run --rm --network none "$IMAGE:962b3ea" node -e "require('bcrypt'); require('mysql2'); require('resend'); const fs=require('fs'); if(fs.existsSync('.env') || fs.existsSync('.git')) process.exit(1)"
+          docker run -d --name smoke --network none -e MAINTENANCE_MODE=true -e DB_HOST=127.0.0.1 -e DB_PORT=1 -e PORT=5000 "$IMAGE:962b3ea"
+          sleep 4
+          docker exec smoke node -e "fetch('http://127.0.0.1:5000/healthz').then(r=>r.json()).then(j=>{if(j.maintenance!==true)process.exit(1)})"
+          docker rm -f smoke
+      - name: Publish and verify private digest
+        run: |
+          set -euo pipefail
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker push "$IMAGE:962b3ea"
+          gh api /users/mahlokwa/packages/container/sna-private-probe-20261207-962b3ea > visibility.json
+          jq -e '.visibility == "private"' visibility.json
+          ref=$(docker image inspect "$IMAGE:962b3ea" --format '{{index .RepoDigests 0}}')
+          test "${ref#*@sha256:}" != "$ref"
+          docker image rm "$IMAGE:962b3ea"
+          docker pull "$ref"
+          test "$(docker image inspect "$ref" --format '{{.Architecture}}')" = amd64
+          test "$(docker image inspect "$ref" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = 962b3ea0e91f619168b0a5613005e833051a2802
+          printf 'VERIFIED_PRIVATE_IMAGE=%s\n' "$ref"
+          printf 'Private image: `%s`\n' "$ref" >> "$GITHUB_STEP_SUMMARY"
+          docker logout ghcr.io
