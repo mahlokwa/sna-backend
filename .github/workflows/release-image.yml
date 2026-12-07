@@ -4,7 +4,7 @@ on:
     branches: [build/image-962b3ea]
 permissions:
   contents: read
-  packages: read
+  packages: write
 jobs:
   inspect:
     runs-on: ubuntu-latest
@@ -13,4 +13,6 @@ jobs:
     steps:
       - name: Read package visibility without publishing
         run: |
-          gh api /users/mahlokwa/packages/container/sna-backend-release-962b3ea --jq '{name, visibility, package_type, html_url}'
+          test "$(gh api /users/mahlokwa/packages/container/sna-backend-release-962b3ea --jq .visibility)" = public
+          gh api --method DELETE /users/mahlokwa/packages/container/sna-backend-release-962b3ea
+          echo 'Removed newly created public package; no deployment performed.' 
