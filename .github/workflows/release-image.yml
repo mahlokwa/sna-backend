@@ -1,57 +1,16 @@
-name: Pinned private backend image
+name: Verify image package privacy
 on:
   push:
     branches: [build/image-962b3ea]
 permissions:
   contents: read
-  packages: write
-concurrency:
-  group: pinned-backend-image
-  cancel-in-progress: false
+  packages: read
 jobs:
-  image:
+  inspect:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
     env:
-      IMAGE: ghcr.io/mahlokwa/sna-backend-release-962b3ea
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-          path: packaging
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          ref: 962b3ea0e91f619168b0a5613005e833051a2802
-          persist-credentials: false
-          path: source
-      - name: Check package visibility before publishing
+      - name: Read package visibility without publishing
         run: |
-          set -euo pipefail
-          code=$(curl -sS -o package.json -w '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/users/mahlokwa/packages/container/sna-backend-release-962b3ea)
-          if [ "$code" = 200 ]; then jq -e '.visibility == "private"' package.json; elif [ "$code" != 404 ]; then exit 1; fi
-      - name: Build exact source and test image
-        run: |
-          set -euo pipefail
-          test "$(git -C source rev-parse HEAD)" = 962b3ea0e91f619168b0a5613005e833051a2802
-          cp packaging/container/Dockerfile packaging/container/.dockerignore source/
-          docker build --platform linux/amd64 -t "$IMAGE:962b3ea" source
-          test "$(docker image inspect "$IMAGE:962b3ea" --format '{{.Architecture}}')" = amd64
-          docker run --rm --network none "$IMAGE:962b3ea" node --check server.js
-          docker run --rm --network none "$IMAGE:962b3ea" node -e "require('bcrypt'); require('mysql2'); require('resend'); const fs=require('fs'); if(fs.existsSync('.env') || fs.existsSync('.git')) process.exit(1)"
-          docker run -d --name smoke --network none -e MAINTENANCE_MODE=true -e DB_HOST=127.0.0.1 -e DB_PORT=1 -e PORT=5000 "$IMAGE:962b3ea"
-          sleep 4
-          docker exec smoke node -e "fetch('http://127.0.0.1:5000/healthz').then(r=>r.json()).then(j=>{if(j.maintenance!==true)process.exit(1)})"
-          docker rm -f smoke
-      - name: Publish and verify private digest
-        run: |
-          set -euo pipefail
-          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-          docker push "$IMAGE:962b3ea"
-          gh api /users/mahlokwa/packages/container/sna-backend-release-962b3ea > visibility.json
-          jq -e '.visibility == "private"' visibility.json
-          ref=$(docker image inspect "$IMAGE:962b3ea" --format '{{index .RepoDigests 0}}')
-          test "${ref#*@sha256:}" != "$ref"
-          printf 'VERIFIED_PRIVATE_IMAGE=%s\n' "$ref"
-          printf 'Private image: `%s`\n' "$ref" >> "$GITHUB_STEP_SUMMARY"
-          docker logout ghcr.io
+          gh api /users/mahlokwa/packages/container/sna-backend-release-962b3ea --jq '{name, visibility, package_type, html_url}'
