@@ -14,12 +14,22 @@ router.use((req, res, next) => { res.set('Cache-Control', 'no-store'); next(); }
 router.use((req, res, next) => req.method === 'POST' && req.path === '/login' ? next() : auth.authenticate(req, res, next));
 router.post('/logout', auth.logout);
 router.get('/me', (req, res) => res.json(req.staff));
+router.put('/:staffId/booking-enabled', auth.roles('instructor'), auth.own(req => req.params.staffId), endpoint(async (req, res) => {
+  if (typeof req.body.enabled !== 'boolean') fail(400, 'Choose ON or OFF.');
+  await withTransaction(db.promise(), async connection => {
+    const [rows] = await connection.query('SELECT staffId FROM staff WHERE staffId = ? FOR UPDATE', [req.staff.staffId]);
+    if (!rows.length) fail(404, 'Instructor not found.');
+    await connection.query('UPDATE staff SET booking_enabled = ? WHERE staffId = ?', [req.body.enabled, req.staff.staffId]);
+  });
+  res.json({ bookingEnabled: req.body.enabled });
+}));
 router.get('/:staffId/booking-availability', auth.roles('instructor'), auth.own(req => req.params.staffId), endpoint(async (req, res) => {
   const dates = availabilityDates();
   const date = req.query.date || dates[0];
   if (!dates.includes(date)) fail(400, 'Choose one of the next seven dates, starting tomorrow.');
   const [rows] = await db.promise().query('SELECT start_time, enabled FROM instructor_slot_availability WHERE instructor_id = ? AND lesson_date = ?', [req.staff.staffId, date]);
-  res.json({ dates, date, slots: lessonSlots().map(time => ({ time, enabled: !rows.some(row => row.start_time.slice(0, 5) === time && !row.enabled) })) });
+  const [[staff]] = await db.promise().query('SELECT booking_enabled FROM staff WHERE staffId = ?', [req.staff.staffId]);
+  res.json({ bookingEnabled: Boolean(staff.booking_enabled), dates, date, slots: lessonSlots().map(time => ({ time, enabled: !rows.some(row => row.start_time.slice(0, 5) === time && !row.enabled) })) });
 }));
 router.put('/:staffId/booking-availability', auth.roles('instructor'), auth.own(req => req.params.staffId), endpoint(async (req, res) => {
   const { date, time, enabled } = req.body;

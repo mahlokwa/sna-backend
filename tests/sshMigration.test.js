@@ -38,3 +38,12 @@ test('failure after a migration side effect is not retried or followed by anothe
 test('journal failure prevents starting the migration',async()=>{
  let called=false;await assert.rejects(runSequence({apply:true,runStep:async()=>{called=true;},record:async()=>{throw Error('disk full');}}));assert.equal(called,false);
 });
+test('registry-only mode cannot schedule historical migrations',async()=>{
+ const calls=[],journal=[];
+ await runSequence({apply:true,registryOnly:true,runStep:async step=>calls.push(step),record:async x=>journal.push(x)});
+ assert.deepEqual(calls,['migrate-registration-name-registry.js']);
+ assert.deepEqual(journal.map(x=>x.status),['started','complete']);
+ calls.length=0;
+ await runSequence({apply:false,registryOnly:true,runStep:async step=>calls.push(step),record:async()=>{}});
+ assert.deepEqual(calls,['check']);
+});

@@ -9,7 +9,7 @@ import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { createRecoveryQueue } from '../../services/recoveryQueue.js';
-import { schoolDate } from '../../utils/bookingRules.js';
+import { schoolDate, normalizeName } from '../../utils/bookingRules.js';
 
 const socket = process.env.MYSQL_TEST_SOCKET;
 const backend = fileURLToPath(new URL('../../', import.meta.url));
@@ -95,6 +95,51 @@ test('real MySQL staging rehearsal', { skip: !socket, timeout: 120000 }, async t
       const [rows]=await legacy.query('SELECT customerId,booking_token FROM customers ORDER BY customerId');
       assert.equal(rows.length,2);assert.equal(rows[0].customerId,1);assert.equal(rows[0].booking_token,'CUST-LEGACYAA');
     } finally { await legacy.end(); await admin.query(`DROP DATABASE \`${legacyName}\``); }
+  });
+  await t.test('registry initialization preserves 505 historical customers including 33 duplicate groups and 74 matching records', async () => {
+    // Existing two fixtures form the first group. Add 8 triples, 24 pairs, 431 singles.
+    const names=[];
+    for(let group=0;group<32;group++) for(let member=0;member<(group<8?3:2);member++) {
+      const base=`Historical Group ${group}`;
+      names.push(member===0 ? base : `  ${base.toUpperCase().replaceAll(' ','   ')}  `);
+    }
+    for(let i=0;i<431;i++) names.push(`Historical Unique ${i}`);
+    for(const [i,name] of names.entries()) await pool.query("INSERT INTO customers (fullName,registration_name_key,phoneNumber,booking_token) VALUES (?,?,'0000000000',?)",[name,normalizeName(name),`FIXTURE-${i}`]);
+    const snapshot=async()=>Object.fromEntries(await Promise.all(['customers','payments','bookings'].map(async table=>[table,(await pool.query(`SELECT * FROM ${table} ORDER BY 1`))[0]])));
+    const before=await snapshot(); assert.equal(before.customers.length,505);
+    const [[duplicates]]=await pool.query('SELECT COUNT(*) groups_count,SUM(n) records_count FROM (SELECT COUNT(*) n FROM customers GROUP BY registration_name_key HAVING COUNT(*)>1) d');
+    assert.equal(duplicates.groups_count,33);assert.equal(Number(duplicates.records_count),74);
+    for(let i=0;i<2;i++){const result=await command('scripts/migrate-registration-name-registry.js');assert.equal(result.code,0,result.output);}
+    assert.deepEqual(await snapshot(),before);
+    assert.equal((await pool.query('SELECT COUNT(*) total FROM registration_name_registry'))[0][0].total,464);
+    assert.equal((await pool.query("SHOW INDEX FROM customers WHERE Key_name='unique_registration_name'"))[0].length,0);
+    const [keys]=await pool.query('SELECT normalized_name FROM registration_name_registry');
+    assert.deepEqual(new Set(keys.map(r=>r.normalized_name)),new Set(before.customers.map(c=>normalizeName(c.fullName))));
+  });
+  await t.test('registry migration rejects inconsistent keys and incompatible schema without changing historical records', async () => {
+    const name=`${database}_registry_guard`;
+    await admin.query(`CREATE DATABASE \`${name}\``);
+    const guard=await mysql.createConnection({socketPath:socket,user:'root',database:name});
+    try {
+      await guard.query('CREATE TABLE customers (fullName VARCHAR(100),registration_name_key VARCHAR(255))');
+      await guard.query("INSERT INTO customers VALUES ('Historical Name','wrong key')");
+      let result=await command('scripts/migrate-registration-name-registry.js',{DB_NAME:name});assert.notEqual(result.code,0);
+      assert.equal((await guard.query("SHOW TABLES LIKE 'registration_name_registry'"))[0].length,0);
+      assert.equal((await guard.query('SELECT registration_name_key FROM customers'))[0][0].registration_name_key,'wrong key');
+      await guard.query("UPDATE customers SET registration_name_key='historical name'");
+      await guard.query('CREATE TABLE registration_name_registry (normalized_name VARCHAR(255)) ENGINE=InnoDB');
+      result=await command('scripts/migrate-registration-name-registry.js',{DB_NAME:name});assert.notEqual(result.code,0);
+      assert.equal((await guard.query('SELECT COUNT(*) total FROM registration_name_registry'))[0][0].total,0);
+      await guard.query('DROP TABLE registration_name_registry');
+      await guard.query('CREATE TABLE registration_name_registry (normalized_name VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL PRIMARY KEY) ENGINE=InnoDB');
+      await guard.query("INSERT INTO customers VALUES ('Second Name','second name')");
+      await guard.query("CREATE TRIGGER fail_seed BEFORE INSERT ON registration_name_registry FOR EACH ROW BEGIN IF NEW.normalized_name='second name' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Synthetic seed failure'; END IF; END");
+      result=await command('scripts/migrate-registration-name-registry.js',{DB_NAME:name});assert.notEqual(result.code,0);
+      assert.equal((await guard.query('SELECT COUNT(*) total FROM registration_name_registry'))[0][0].total,0);
+      assert.equal((await guard.query('SELECT COUNT(*) total FROM customers'))[0][0].total,2);
+      await guard.query('DROP TRIGGER fail_seed');
+      result=await command('scripts/migrate-registration-name-registry.js',{DB_NAME:name});assert.equal(result.code,0,result.output);
+    } finally {await guard.end();await admin.query(`DROP DATABASE \`${name}\``);}
   });
   await t.test('database constraint preserves released history and rejects a second active booking', async () => {
     const insert = status => pool.query("INSERT INTO bookings (customerId,lessonDate,startTime,endTime,status,truck_id,instructorId) VALUES (1,'2035-01-01','15:00','15:30',?,1,1)", [status]);
@@ -193,6 +238,7 @@ test('real MySQL staging rehearsal', { skip: !socket, timeout: 120000 }, async t
       const [insert] = await pool.query(`INSERT INTO customers
         (fullName, registration_name_key, phoneNumber, package_type, packagePrice, drivingLessonsPrice, learnersFee, totalLessons, pricePerLesson, lessonsUsed, booking_token)
         VALUES (?, ?, '0000000000', 'code8', 3000, 3000, 0, 20, 150, 0, ?)`, [name, name.toLowerCase(), token]);
+      await pool.query('INSERT INTO registration_name_registry (normalized_name) VALUES (?)',[normalizeName(name)]);
       await pool.query('INSERT INTO payments (customerId, amountPaid, amountTowardLessons, paymentDate) VALUES (?, 3000, 3000, CURDATE())', [insert.insertId]);
       const login = await request(a, '/bookings/verify-token', 'POST', undefined, { token });
       assert.equal(login.status, 200);
@@ -299,6 +345,33 @@ test('real MySQL staging rehearsal', { skip: !socket, timeout: 120000 }, async t
       await request(a,`/bookings/cancel/${results[1].body.bookingId}`,'PUT',learnerToken,{});
     }
   });
+  await t.test('global availability overrides slots, persists across restart, preserves history and serializes with booking', async () => {
+    const path='/staff/1/booking-enabled';
+    for (const [token,expected] of [[undefined,401],[learnerToken,401],[employerToken,403]]) assert.equal((await request(a,path,'PUT',token,{enabled:false})).status,expected);
+    assert.equal((await request(a,'/staff/2/booking-enabled','PUT',staffToken,{enabled:false})).status,403);
+    assert.equal((await request(a,path,'PUT',staffToken,{enabled:'false'})).status,400);
+    const [slots]=await pool.query('SELECT * FROM instructor_slot_availability WHERE instructor_id=1 ORDER BY lesson_date,start_time');
+    const [history]=await pool.query('SELECT * FROM bookings ORDER BY bookingId');
+    assert.equal((await request(a,path,'PUT',staffToken,{enabled:false})).status,200);
+    await stop(a.child); a=await start();
+    assert.equal((await request(a,'/staff/1/booking-availability','GET',staffToken)).body.bookingEnabled,false);
+    assert.equal((await request(b,'/bookings/create','POST',learnerToken,{bookingDate:schoolDate(1),bookingTime:'01:00 PM',truckId:1})).status,409);
+    assert.ok(!(await request(a,`/bookings/available-trucks?lessonDate=${schoolDate(1)}&startTime=13:00`)).body.some(v=>v.truckId===1));
+    assert.deepEqual((await pool.query('SELECT * FROM bookings ORDER BY bookingId'))[0],history);
+    assert.equal((await request(a,path,'PUT',staffToken,{enabled:true})).status,200);
+    assert.deepEqual((await pool.query('SELECT * FROM instructor_slot_availability WHERE instructor_id=1 ORDER BY lesson_date,start_time'))[0],slots);
+    assert.equal((await request(a,'/bookings/create','POST',learnerToken,{bookingDate:schoolDate(1),bookingTime:'11:00 AM',truckId:1})).status,409);
+    const booked=await request(a,'/bookings/create','POST',learnerToken,{bookingDate:schoolDate(1),bookingTime:'01:00 PM',truckId:1}); assert.equal(booked.status,201);
+    await request(a,path,'PUT',staffToken,{enabled:false});
+    assert.equal((await pool.query('SELECT status FROM bookings WHERE bookingId=?',[booked.body.bookingId]))[0][0].status,'booked');
+    assert.equal((await request(a,`/bookings/cancel/${booked.body.bookingId}`,'PUT',learnerToken,{})).status,200);
+    await request(a,path,'PUT',staffToken,{enabled:true});
+    const results=await Promise.all([request(a,path,'PUT',staffToken,{enabled:false}),request(b,'/bookings/create','POST',learnerToken,{bookingDate:schoolDate(1),bookingTime:'01:30 PM',truckId:1})]);
+    assert.equal(results[0].status,200);assert.ok([201,409].includes(results[1].status));
+    assert.equal((await request(b,'/bookings/create','POST',learnerToken,{bookingDate:schoolDate(1),bookingTime:'02:00 PM',truckId:1})).status,409);
+    if(results[1].status===201) await request(a,`/bookings/cancel/${results[1].body.bookingId}`,'PUT',learnerToken,{});
+    await request(a,path,'PUT',staffToken,{enabled:true});
+  });
   await t.test('Today Upcoming Past Archive partition dates and retain every status',async()=>{
     const today=schoolDate(), month=today.slice(0,7)+'-01';
     const archiveDate=new Date(Date.parse(month+'T12:00:00Z')-86400000).toISOString().slice(0,10);
@@ -316,12 +389,12 @@ test('real MySQL staging rehearsal', { skip: !socket, timeout: 120000 }, async t
     assert.equal((await request(a,'/bookings/instructor/1?view=invalid','GET',staffToken)).status,400);
     const [rows]=await pool.query('SELECT bookingId FROM bookings WHERE bookingId IN (?)',[ids.map(x=>x[0])]);assert.equal(rows.length,ids.length);
   });
-  await t.test('registration retries are atomic, survive lost responses/restarts, reject changed details and permit shared names and contacts',async()=>{
+  await t.test('registration retries are atomic, survive lost responses/restarts, reject changed details and duplicate normalized names',async()=>{
     const body={requestId:randomUUID(),fullName:'Synthetic Retry Learner',phoneNumber:'0123456789',email:'shared@example.test',package_type:'code8',paymentStatus:'paid',packagePrice:2000};
     const results=await Promise.all([request(a,'/customers/','POST',employerToken,body),request(b,'/customers/','POST',employerToken,body)]);
     assert.deepEqual(results.map(r=>r.status),[201,201]); assert.deepEqual(results[0].body,results[1].body);
     // Discard the response as a client would after a lost connection, then restart.
-    const lost={...body,requestId:randomUUID()};
+    const lost={...body,fullName:'Synthetic Lost Response Learner',requestId:randomUUID()};
     const dropResponse = createServer(async (req, res) => {
       for await (const chunk of req) { /* consume the synthetic request */ }
       await request(a,'/customers/','POST',employerToken,lost);
@@ -337,15 +410,85 @@ test('real MySQL staging rehearsal', { skip: !socket, timeout: 120000 }, async t
     assert.equal((await request(b,'/customers/','POST',employerToken,{...body,phoneNumber:'0999999999'})).status,409);
     assert.equal((await request(b,'/customers/','POST',staffToken,body)).status,409);
     const separate=await request(b,'/customers/','POST',employerToken,{...body,requestId:randomUUID()});
-    assert.equal(separate.status,201);assert.notEqual(separate.body.customerId,results[0].body.customerId);
+    assert.equal(separate.status,409); assert.match(separate.body.message,/token recovery/); assert.equal(separate.body.bookingToken,undefined);
     const [rows]=await pool.query("SELECT c.customerId,c.packagePrice,c.pricePerLesson,COUNT(p.paymentId) payments FROM customers c LEFT JOIN payments p ON p.customerId=c.customerId WHERE c.registration_name_key='synthetic retry learner' GROUP BY c.customerId");
-    assert.equal(rows.length,3); for(const row of rows) {assert.equal(row.payments,1);assert.equal(Number(row.packagePrice),2000);assert.equal(Number(row.pricePerLesson),100);}
+    assert.equal(rows.length,1); for(const row of rows) {assert.equal(row.payments,1);assert.equal(Number(row.packagePrice),2000);assert.equal(Number(row.pricePerLesson),100);}
     const review=await request(a,'/customers/all','GET',employerToken); assert.equal(review.status,200);
-    assert.equal(Number(review.body.find(row=>row.customerId===separate.body.customerId).matchingNameReview),1);
+    assert.equal(Number(review.body.find(row=>row.customerId===results[0].body.customerId).matchingNameReview),0);
     assert.equal((await request(a,'/customers/all')).status,401);
     assert.equal((await request(a,'/customers/all','GET',learnerToken)).status,401);
     assert.equal((await request(a,'/customers/all','GET',staffToken)).status,403);
     const profile=await request(a,'/customers/1','GET',learnerToken);assert.equal(profile.body.matchingNameReview,undefined);
+  });
+  await t.test('historical names including normalized variants reject without exposing or changing any historical records', async () => {
+    await pool.query('DELETE FROM auth_rate_limits');
+    const tables=['customers','payments','bookings'];
+    const before=await Promise.all(tables.map(async table=>(await pool.query(`SELECT * FROM ${table} ORDER BY 1`))[0]));
+    for(const fullName of ['Synthetic Learner','  SYNTHETIC   LEARNER ','Historical Group 0','Ｈｉｓｔｏｒｉｃａｌ Ｇｒｏｕｐ ０','Historical Unique 430']) {
+      const result=await request(a,'/customers','POST',employerToken,{requestId:randomUUID(),fullName,phoneNumber:'0000000000',package_type:'code8',paymentStatus:'paid'});
+      assert.equal(result.status,409);assert.deepEqual(Object.keys(result.body),['message']);assert.match(result.body.message,/token recovery/);
+    }
+    assert.deepEqual(await Promise.all(tables.map(async table=>(await pool.query(`SELECT * FROM ${table} ORDER BY 1`))[0])),before);
+  });
+  await t.test('different request IDs racing across instances create exactly one normalized learner and payment', async () => {
+    // Reset only synthetic rate-limit counters so this concurrency assertion reaches registration.
+    await pool.query('DELETE FROM auth_rate_limits');
+    const base={phoneNumber:'0123456789',package_type:'code8',paymentStatus:'paid'};
+    const results=await Promise.all(['Concurrent Learner','  CONCURRENT   LEARNER  '].map((fullName,i)=>request(i?a:b,'/customers','POST',employerToken,{...base,fullName,requestId:randomUUID()})));
+    assert.deepEqual(results.map(r=>r.status).sort(),[201,409]);
+    const [[counts]]=await pool.query("SELECT COUNT(DISTINCT c.customerId) learners, COUNT(p.paymentId) payments FROM customers c LEFT JOIN payments p ON p.customerId=c.customerId WHERE registration_name_key='concurrent learner'");
+    assert.equal(counts.learners,1); assert.equal(counts.payments,1);
+    for (const fullName of ['Concurrent Learner','concurrent learner',' Concurrent  Learner ']) {
+      const result=await request(a,'/customers','POST',undefined,{...base,paymentStatus:'owing',fullName,requestId:randomUUID()});
+      assert.equal(result.status,409); assert.match(result.body.message,/token recovery/);
+      assert.deepEqual(Object.keys(result.body),['message']);
+    }
+  });
+  await t.test('registration fails closed without its registry and archived names remain reserved', async () => {
+    const body={requestId:randomUUID(),fullName:'Unmigrated Registration',phoneNumber:'0123456789',package_type:'code8'};
+    await pool.query('DELETE FROM auth_rate_limits');
+    await pool.query('RENAME TABLE registration_name_registry TO registry_temporarily_missing');
+    try {
+      assert.equal((await fetch(`http://127.0.0.1:${a.port}/health/ready`)).status,503);
+      assert.equal((await request(a,'/customers','POST',undefined,body)).status,503);
+      assert.equal((await pool.query('SELECT COUNT(*) total FROM registration_requests WHERE request_id=?',[body.requestId]))[0][0].total,0);
+    } finally { await pool.query('RENAME TABLE registry_temporarily_missing TO registration_name_registry'); }
+    await pool.query("UPDATE customers SET archived=1 WHERE registration_name_key='concurrent learner'");
+    const duplicate=await request(a,'/customers','POST',undefined,{...body,requestId:randomUUID(),fullName:'CONCURRENT LEARNER'});
+    assert.equal(duplicate.status,409);assert.deepEqual(Object.keys(duplicate.body),['message']);
+  });
+  await t.test('incomplete registry coverage fails readiness and registration; additive rerun repairs only the registry', async () => {
+    const [[before]]=await pool.query("SELECT COUNT(*) total FROM customers WHERE registration_name_key='historical group 0'");
+    await pool.query("DELETE FROM registration_name_registry WHERE normalized_name='historical group 0'");
+    assert.equal((await fetch(`http://127.0.0.1:${a.port}/health/ready`)).status,503);
+    const result=await request(a,'/customers','POST',undefined,{requestId:randomUUID(),fullName:'Historical Group 0',phoneNumber:'0000000000',package_type:'code8'});
+    assert.equal(result.status,503);
+    const seeded=await command('scripts/migrate-registration-name-registry.js');assert.equal(seeded.code,0,seeded.output);
+    assert.equal((await fetch(`http://127.0.0.1:${a.port}/health/ready`)).status,200);
+    assert.equal((await pool.query("SELECT COUNT(*) total FROM customers WHERE registration_name_key='historical group 0'"))[0][0].total,before.total);
+  });
+  await t.test('owner archive and deletion preserve reservations permanently and migration never frees deleted names', async () => {
+    await pool.query('DELETE FROM auth_rate_limits');
+    const body={requestId:randomUUID(),fullName:'Synthetic Deletion Policy',phoneNumber:'0000000000',package_type:'code8'};
+    const created=await request(a,'/customers','POST',employerToken,body);assert.equal(created.status,201);
+    assert.equal((await request(a,`/customers/archive/${created.body.customerId}`,'PUT',employerToken,{})).status,200);
+    assert.equal((await request(b,'/customers','POST',undefined,{...body,requestId:randomUUID()})).status,409);
+    assert.equal((await request(a,`/customers/delete/${created.body.customerId}`,'DELETE',employerToken)).status,200);
+    assert.equal((await pool.query('SELECT COUNT(*) total FROM customers WHERE customerId=?',[created.body.customerId]))[0][0].total,0);
+    assert.equal((await pool.query('SELECT COUNT(*) total FROM registration_name_registry WHERE normalized_name=?',[normalizeName(body.fullName)]))[0][0].total,1);
+    const seeded=await command('scripts/migrate-registration-name-registry.js');assert.equal(seeded.code,0,seeded.output);
+    assert.equal((await request(b,'/customers','POST',undefined,{...body,requestId:randomUUID()})).status,409);
+    const replay=await request(b,'/customers','POST',employerToken,body);assert.equal(replay.status,201);assert.deepEqual(replay.body,created.body);
+    assert.equal((await pool.query('SELECT COUNT(*) total FROM customers WHERE customerId=?',[created.body.customerId]))[0][0].total,0);
+  });
+  await t.test('failed customer creation rolls back name reservation and request receipt', async () => {
+    const body={requestId:randomUUID(),fullName:'Synthetic Customer Failure',phoneNumber:'0000000000',package_type:'code8'};
+    await pool.query("CREATE TRIGGER fail_customer BEFORE INSERT ON customers FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Synthetic customer failure'");
+    try{assert.equal((await request(a,'/customers','POST',employerToken,body)).status,500);}
+    finally{await pool.query('DROP TRIGGER fail_customer');}
+    assert.equal((await pool.query('SELECT COUNT(*) total FROM registration_name_registry WHERE normalized_name=?',[normalizeName(body.fullName)]))[0][0].total,0);
+    assert.equal((await pool.query('SELECT COUNT(*) total FROM registration_requests WHERE request_id=?',[body.requestId]))[0][0].total,0);
+    assert.equal((await request(b,'/customers','POST',employerToken,{...body,requestId:randomUUID()})).status,201);
   });
   await t.test('a failed payment rolls back the registration request and learner together',async()=>{
     const body={requestId:randomUUID(),fullName:'Synthetic Rollback',phoneNumber:'0123456789',package_type:'code8',paymentStatus:'paid'};
@@ -354,7 +497,8 @@ test('real MySQL staging rehearsal', { skip: !socket, timeout: 120000 }, async t
     finally {await pool.query('DROP TRIGGER synthetic_payment_failure');}
     const [[saved]]=await pool.query('SELECT COUNT(*) total FROM registration_requests WHERE request_id=?',[body.requestId]);assert.equal(saved.total,0);
     const [[learners]]=await pool.query("SELECT COUNT(*) total FROM customers WHERE fullName='Synthetic Rollback'");assert.equal(learners.total,0);
-    assert.equal((await request(b,'/customers/','POST',employerToken,body)).status,201);
+    assert.equal((await pool.query('SELECT COUNT(*) total FROM registration_name_registry WHERE normalized_name=?',[normalizeName(body.fullName)]))[0][0].total,0);
+    assert.equal((await request(b,'/customers/','POST',employerToken,{...body,requestId:randomUUID()})).status,201);
   });
   await t.test('durable queue retries delivery and reclaims an expired worker lease',async()=>{
     await stop(a.child); await stop(b.child);

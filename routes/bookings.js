@@ -108,8 +108,8 @@ router.post('/create', access.authenticate, access.learnerOnly, access.customer(
     const [vehicles] = await connection.query('SELECT instructor_id FROM trucks WHERE id = ?', [truckId]);
     if (!vehicles[0]?.instructor_id) fail(409, 'Vehicle has no instructor.');
     const instructorId = vehicles[0].instructor_id;
-    const [staff] = await connection.query('SELECT is_active FROM staff WHERE staffId = ? FOR UPDATE', [instructorId]);
-    if (!staff[0]?.is_active) fail(409, 'Instructor is unavailable.');
+    const [staff] = await connection.query('SELECT is_active, booking_enabled FROM staff WHERE staffId = ? FOR UPDATE', [instructorId]);
+    if (!staff[0]?.is_active || !staff[0]?.booking_enabled) fail(409, 'Instructor is unavailable.');
     const [closed] = await connection.query('SELECT enabled FROM instructor_slot_availability WHERE instructor_id = ? AND lesson_date = ? AND start_time = ? FOR UPDATE', [instructorId, bookingDate, time.start]);
     if (closed[0] && !closed[0].enabled) fail(409, 'This lesson slot is closed. Choose another time.');
     const [trucks] = await connection.query('SELECT * FROM trucks WHERE id = ? FOR UPDATE', [truckId]);
@@ -136,7 +136,7 @@ router.get('/day-availability', access.authenticate, access.learnerOnly, access.
   const customerId = req.learner.customerId;
   const slotAvailability = {};
   const open = lessonDate === schoolDate(1);
-  const [trucks] = await db.promise().query(`SELECT t.id, t.instructor_id FROM trucks t JOIN staff s ON s.staffId = t.instructor_id WHERE t.is_active = 1 AND s.is_active = 1`);
+  const [trucks] = await db.promise().query(`SELECT t.id, t.instructor_id FROM trucks t JOIN staff s ON s.staffId = t.instructor_id WHERE t.is_active = 1 AND s.is_active = 1 AND s.booking_enabled = 1`);
   const [bookings] = await db.promise().query("SELECT customerId, truck_id, instructorId, startTime, endTime FROM bookings WHERE lessonDate = ? AND status NOT IN ('cancelled', 'rejected')", [lessonDate || '']);
   const [closed] = await db.promise().query('SELECT instructor_id, start_time FROM instructor_slot_availability WHERE lesson_date = ? AND enabled = 0', [lessonDate || '']);
   for (let minutes = 420; minutes <= 1020; minutes += 30) {
@@ -152,7 +152,7 @@ router.get('/available-trucks', endpoint(async (req, res) => {
   if (!/^(0[7-9]|1[0-7]):(00|30)$/.test(startTime || '') || startTime > '17:00') fail(400, 'Invalid time');
   const [rows] = await db.promise().query(`SELECT t.id AS truckId, t.number_plate,
     NOT EXISTS (SELECT 1 FROM instructor_slot_availability a WHERE a.instructor_id = t.instructor_id AND a.lesson_date = ? AND a.start_time = ? AND a.enabled = 0) AND NOT EXISTS (SELECT 1 FROM bookings b WHERE b.lessonDate = ? AND b.status NOT IN ('cancelled', 'rejected') AND (b.truck_id = t.id OR b.instructorId = t.instructor_id) AND b.startTime < ADDTIME(?, '00:30:00') AND b.endTime > ?) AS isAvailable
-    FROM trucks t JOIN staff s ON s.staffId = t.instructor_id WHERE t.is_active = 1 AND s.is_active = 1`, [lessonDate, startTime, lessonDate, startTime, startTime]);
+    FROM trucks t JOIN staff s ON s.staffId = t.instructor_id WHERE t.is_active = 1 AND s.is_active = 1 AND s.booking_enabled = 1`, [lessonDate, startTime, lessonDate, startTime, startTime]);
   res.json(rows);
 }));
 

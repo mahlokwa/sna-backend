@@ -5,6 +5,7 @@ export const migrations = Object.freeze([
   'migrate-booking-updates.js', 'migrate-security.js',
   'migrate-slot-availability.js', 'migrate-active-booking-slots.js',
 ]);
+export const registryMigration = 'migrate-registration-name-registry.js';
 export const serviceId = 'd6ff874c-68ba-4fe4-a2fa-8aa369b3ba8e';
 export const sshTarget = '5f53f049-8a1b-4668-a3f7-5672d8877d58@ssh.railway.com';
 export const tlsIdentity = 'MySQL_Server_9.4.0_Auto_Generated_Server_Certificate';
@@ -56,8 +57,8 @@ export async function openSshMysql(key, timeoutMs, spawnSsh = spawn) {
 }
 
 // No automatic retries or resume. A started entry is durable BEFORE execution.
-export async function runSequence({apply,runStep,record}) {
-  const steps=apply?migrations:['check'];
+export async function runSequence({apply,runStep,record,registryOnly=false}) {
+  const steps=apply?(registryOnly?[registryMigration]:migrations):['check'];
   for(const step of steps) {
     await record({step,status:'started'});
     try {await runStep(step);}

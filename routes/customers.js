@@ -1,3 +1,4 @@
+import { requireLearnerNameRegistry } from '../services/learnerNameRegistry.js';
 import { createHash } from 'node:crypto';
 import { createRecoveryQueue } from '../services/recoveryQueue.js';
 import express from "express";
@@ -40,6 +41,7 @@ router.post('/', rateLimit({ namespace: 'registration-ip', limit: 10, windowMs: 
   if (typeof data.fullName !== 'string' || !normalizeName(data.fullName) || !data.phoneNumber) fail(400, 'Name and phone number are required.');
   const nameKey = normalizeName(data.fullName);
   const bookingToken = generateCustomerToken();
+  const duplicateMessage = 'A learner with this name is already registered. Use token recovery on the booking sign-in page, or contact the office for help.';
   const result = await transaction(async connection => {
       // INSERT waits for an in-flight transaction with this ID. Rolled-back attempts
       // leave no reservation; committed attempts return the saved original response.
@@ -48,6 +50,11 @@ router.post('/', rateLimit({ namespace: 'registration-ip', limit: 10, windowMs: 
       const [[saved]] = await connection.query('SELECT payload_hash, response_json FROM registration_requests WHERE request_id = ? FOR UPDATE', [requestId.toLowerCase()]);
       if (saved.payload_hash !== payloadHash) fail(409, 'This request ID was already used with different registration details.');
       if (saved.response_json) return { response: typeof saved.response_json === 'string' ? JSON.parse(saved.response_json) : saved.response_json, created: false };
+      await requireLearnerNameRegistry(connection);
+      // This unique insert serializes competing names across API processes.
+      // Reservation, customer, initial payment and request receipt commit together.
+      try { await connection.query('INSERT INTO registration_name_registry (normalized_name) VALUES (?)', [nameKey]); }
+      catch (error) { if (error.code === 'ER_DUP_ENTRY') fail(409, duplicateMessage); throw error; }
       const [insert] = await connection.query(`INSERT INTO customers (fullName, registration_name_key, phoneNumber, email, address, package_type, packagePrice, drivingLessonsPrice, learnersFee, totalLessons, pricePerLesson, lessonsUsed, emergency_contact_name, emergency_contact_phone, booking_token) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
         [data.fullName.trim(), nameKey, data.phoneNumber, data.email || null, data.address || null, data.package_type, data.packagePrice, data.drivingLessonsPrice, data.learnersFee, data.totalLessons, data.pricePerLesson, data.emergency_contact_name || null, data.emergency_contact_phone || null, bookingToken]);
       if (data.paymentStatus === 'paid') await connection.query("INSERT INTO payments (customerId, amountPaid, amountTowardLessons, amountTowardLearners, paymentDate, recordedBy) VALUES (?, ?, ?, ?, CURDATE(), 'System - Paid in Full')", [insert.insertId, data.packagePrice, data.drivingLessonsPrice, data.learnersFee]);
@@ -164,7 +171,8 @@ router.put("/archive/:customerId", auth.authenticate, auth.roles('employer'),  (
   });
 });
 
-// delete customer
+// Delete customer. Names remain permanently reserved in registration_name_registry.
+// Do not delete a reservation here, including when the last matching customer is removed.
 router.delete("/delete/:customerId", auth.authenticate, auth.roles('employer'),  (req, res) => {
   const { customerId } = req.params;
 

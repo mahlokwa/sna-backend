@@ -10,7 +10,7 @@ let journal,active,interrupted=false;
 for(const signal of ['SIGINT','SIGTERM'])process.on(signal,()=>{interrupted=true;active?.kill('SIGTERM');});
 try {
   const args=process.argv.slice(2), values={};
-  const flags=new Set(['--check','--apply','--maintenance-confirmed','--backup-verified']);
+  const flags=new Set(['--check','--apply','--registry-only','--maintenance-confirmed','--backup-verified']);
   const options=new Set(['--ssh-key','--ca','--journal','--greeting-timeout-ms','--step-timeout-ms','--tls-servername']);
   for(let i=0;i<args.length;i++) {
     const key=args[i];if(key in values)throw Error('Duplicate argument');
@@ -41,7 +41,7 @@ MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql --no-defaults --no-login-paths --protocol
   const [password,remoteCa,uuid]=captured.split('\0').filter(Boolean);
   if(!password||!uuid||!/^[0-9a-f-]{36}$/i.test(uuid.trim())||new X509Certificate(remoteCa).fingerprint256!==trustedCa.fingerprint256)throw Error('Pinned CA or server identity verification failed');
   const root=dirname(dirname(fileURLToPath(import.meta.url)));
-  await runSequence({apply,record,runStep:step=>new Promise((yes,no)=>{
+  await runSequence({apply,record,registryOnly:Boolean(values['--registry-only']),runStep:step=>new Promise((yes,no)=>{
     if(interrupted)return no(Error('Interrupted'));
     const env={PATH:process.env.PATH,HOME:process.env.HOME,SSH_AUTH_SOCK:process.env.SSH_AUTH_SOCK,NODE_ENV:'production'};
     const child=spawn(process.execPath,['scripts/ssh-migration-child.js'],{cwd:root,env,stdio:['pipe','ignore','pipe']});active=child;
@@ -53,6 +53,6 @@ MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql --no-defaults --no-login-paths --protocol
     child.once('error',()=>{clearTimeout(timer);active=undefined;no(Error('Child failed'));});
     child.once('exit',(code,signal)=>{clearTimeout(timer);active=undefined;code===0&&!signal&&!timedOut&&!interrupted?yes():no(Error('Child stopped'));});
   })});
-  console.log(apply?'All four migrations completed. Keep maintenance enabled for deployment/checks.':'Read-only SSH/MySQL preflight passed. No migration ran.');
+  console.log(apply?(values['--registry-only']?'Registry-only migration completed. Keep maintenance enabled for deployment/checks.':'All four migrations completed. Keep maintenance enabled for deployment/checks.'):'Read-only SSH/MySQL preflight passed. No migration ran.');
 } catch(error) {console.error(error.message?.startsWith('STOP:')?error.message:'SSH migration runner stopped before completion. Check arguments, SSH access, CA and journal; do not retry an uncertain migration.');process.exitCode=1;}
 finally {await journal?.close();}

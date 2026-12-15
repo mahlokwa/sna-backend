@@ -30,6 +30,10 @@ test('learner access through real routes with isolated fake database', async t =
   const jobs=[];
   let requestHash;
   const connection={query:async (sql,args) => {
+    if(sql.startsWith('SELECT ENGINE')) return [[{ENGINE:'InnoDB'}]];
+    if(sql.startsWith('SELECT COLUMN_NAME')) return [[{COLUMN_NAME:'normalized_name',COLUMN_TYPE:'varchar(255)',IS_NULLABLE:'NO',COLLATION_NAME:'utf8mb4_bin'}]];
+    if(sql.startsWith('SHOW INDEX')) return [[{Non_unique:0,Column_name:'normalized_name',Sub_part:null}]];
+    if(sql.startsWith('SELECT 1 FROM customers')) return [[]];
     if(sql.startsWith('INSERT INTO registration_requests')) {requestHash=args[1]; return [{}];}
     if(sql.startsWith('SELECT payload_hash')) return [[{payload_hash:requestHash,response_json:null}]];
     if(sql.startsWith('SELECT instructor_id FROM trucks')) return [[{instructor_id:8}]];

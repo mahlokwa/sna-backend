@@ -1,11 +1,11 @@
 // Private child process of migrate-ssh.js. Input credentials arrive only on stdin.
 import mysql from 'mysql2';
-import { openSshMysql, migrations } from './lib/ssh-migration.js';
+import { openSshMysql, migrations, registryMigration } from './lib/ssh-migration.js';
 let tunnel,db;
 try {
   let input='';for await(const chunk of process.stdin)input+=chunk;
   const config=JSON.parse(input);input='';
-  if(config.step!=='check'&&!migrations.includes(config.step))throw Error('Unknown migration');
+  if(config.step!=='check'&&config.step!==registryMigration&&!migrations.includes(config.step))throw Error('Unknown migration');
   tunnel=await openSshMysql(config.key,config.greetingTimeoutMs);
   Object.assign(process.env,{
     DB_HOST:'127.0.0.1',DB_PORT:'3306',DB_TLS:'true',DB_TLS_SERVERNAME:config.identity,

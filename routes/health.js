@@ -1,3 +1,4 @@
+import { requireLearnerNameRegistry } from '../services/learnerNameRegistry.js';
 import express from 'express';
 
 export function createHealthRouter(pool) {
@@ -15,6 +16,7 @@ export function createHealthRouter(pool) {
         slots.instructor_id, slots.lesson_date, slots.start_time, slots.enabled, b.status, rr.request_id, rr.payload_hash, rr.response_json
         FROM auth_sessions s, auth_rate_limits r, recovery_email_jobs q, customers c, instructor_slot_availability slots, bookings b, registration_requests rr
         WHERE 1 = 0` });
+      await requireLearnerNameRegistry(pool);
       res.json({ status: 'ready' });
     } catch { res.status(503).json({ status: 'not_ready' }); }
   });
